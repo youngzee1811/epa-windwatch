@@ -1,0 +1,345 @@
+from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+import time
+import urllib.parse
+
+import folium
+import pandas as pd
+import streamlit as st
+from streamlit_folium import st_folium
+from streamlit_autorefresh import st_autorefresh
+
+from windwatch import (load_licence_register, load_bom_public_forecast_text,
+                       geocode_with_fallback, fetch_wind_forecast, fetch_wind_forecasts_batch, send_alert_email)
+
+st.set_page_config(page_title="EPA WindWatch", page_icon="🌬️", layout="wide")
+st.title("🌬️ EPA WindWatch v0.9")
+st.caption("Automated early-warning screening for forecast windy conditions at NSW EPL premises")
+ROOT = Path(__file__).parent
+DATA_FILE = ROOT / "data" / "epawindwatch_issued_list_nsw.xlsx"
+COORD_FILE = ROOT / "data" / "geocoded_premises.csv"
+ALERT_LOG = ROOT / "data" / "sent_alert_keys.csv"
+
+# Optional configuration. Keep secrets out of source code.
+def secret(section, key, default=""):
+    try:
+        return st.secrets.get(section, {}).get(key, default)
+    except Exception:
+        return default
+
+google_key = secret("geocoding", "google_api_key", "")
+smtp_cfg = {k: secret("email", k, "") for k in ["host", "port", "username", "password", "sender", "recipient"]}
+email_ready = all(smtp_cfg.values())
+
+with st.sidebar:
+    st.header("Wind alert settings")
+    wind_threshold = st.number_input("Sustained wind threshold (km/h)", 5, 150, 30, 5)
+    gust_threshold = st.number_input("Wind gust threshold (km/h)", 5, 200, 45, 5)
+    st.caption("Alert if either threshold is met or exceeded.")
+    st.divider()
+    st.header("Automatic monitoring")
+    auto_monitor = st.toggle("Enable automatic refresh and checks", value=False)
+    refresh_minutes = st.selectbox("Refresh interval", [15, 30, 60], index=1, format_func=lambda x: f"Every {x} minutes")
+    email_enabled = st.toggle("Email new alerts", value=False, disabled=not email_ready)
+    if not email_ready:
+        st.caption("Email is not configured yet. See README for setup.")
+    st.divider()
+    st.header("Data sources")
+    st.write("Licence register: supplied EPA spreadsheet")
+    st.write("Address matching: NSW SIX, with optional Google fallback")
+    st.write("Numerical wind forecast: Open-Meteo")
+    st.caption("Numerical alerts are not direct BoM forecasts. BoM regional text forecast is shown separately.")
+    st.caption("Weather data by [Open-Meteo](https://open-meteo.com/).")
+    reload_register = st.button("Reload local register", use_container_width=True)
+
+if reload_register or "premises" not in st.session_state:
+    st.session_state["premises"] = load_licence_register(DATA_FILE)
+premises = st.session_state["premises"].copy()
+if COORD_FILE.exists():
+    coords = pd.read_csv(COORD_FILE, dtype={"epl": str})
+    if "coordinate_expires_at" in coords.columns:
+        expiry = pd.to_datetime(coords["coordinate_expires_at"], errors="coerce", utc=True)
+        google_rows = coords.get("geocode_source", pd.Series("", index=coords.index)).eq("Google Geocoding API")
+        expired_google = google_rows & expiry.notna() & (expiry < pd.Timestamp.now(tz="UTC"))
+        coords = coords.loc[~expired_google].copy()
+        if expired_google.any():
+            coords.to_csv(COORD_FILE, index=False)
+    if not coords.empty:
+        keep = [c for c in ["epl", "lat", "lon", "matched_address", "geocode_confidence", "match_type", "geocode_source"] if c in coords.columns]
+        premises = premises.merge(coords[keep].drop_duplicates("epl"), on="epl", how="left", suffixes=("", "_saved"))
+        for c in ["lat", "lon", "matched_address", "geocode_confidence", "match_type", "geocode_source"]:
+            saved = c + "_saved"
+            if saved in premises.columns:
+                premises[c] = premises[saved].combine_first(premises[c] if c in premises.columns else pd.Series(index=premises.index, dtype=object))
+                premises.drop(columns=[saved], inplace=True)
+
+auto_tick = None
+if auto_monitor:
+    auto_tick = st_autorefresh(interval=int(refresh_minutes) * 60 * 1000, key="windwatch_autorefresh")
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("NSW EPL records", f"{len(premises):,}")
+c2.metric("Premises with address", f"{premises['full_address'].ne('').sum():,}")
+c3.metric("Premises with coordinates", f"{premises['lat'].notna().sum():,}")
+c4.metric("Thresholds", f"{wind_threshold}/{gust_threshold} km/h")
+
+with st.expander("BoM public NSW regional forecast", expanded=False):
+    st.caption("Regional text forecast only; it does not drive the numerical alerts.")
+    try:
+        bom = load_bom_public_forecast_text()
+        areas = ["All forecast areas"] + sorted(bom["Forecast area"].dropna().astype(str).unique().tolist())
+        area = st.selectbox("Forecast area", areas)
+        st.dataframe(bom if area == "All forecast areas" else bom[bom["Forecast area"].eq(area)], use_container_width=True, hide_index=True)
+    except Exception as exc:
+        st.warning(f"BoM regional text forecast unavailable: {exc}")
+
+st.subheader("NSW licensed premises")
+q1, q2, q3 = st.columns([2, 1, 1])
+search = q1.text_input("Search EPL, premises, holder, address or activity")
+lga_options = ["All"] + sorted(x for x in premises["lga"].dropna().astype(str).unique() if x)
+lga = q2.selectbox("Local government area", lga_options)
+activity_options = ["All"] + sorted(x for x in premises["activities"].dropna().astype(str).unique() if x)
+activity = q3.selectbox("Activity", activity_options)
+view = premises.copy()
+if lga != "All": view = view[view["lga"].eq(lga)]
+if activity != "All": view = view[view["activities"].eq(activity)]
+if search:
+    mask = False
+    for col in ["epl", "premises_name", "licence_holder", "full_address", "activities"]:
+        mask = mask | view[col].fillna("").astype(str).str.contains(search, case=False, regex=False)
+    view = view[mask]
+st.write(f"Showing **{len(view):,}** premises")
+st.dataframe(view[["epl", "premises_name", "licence_holder", "full_address", "lga", "activities", "lat", "lon"]], use_container_width=True, hide_index=True)
+
+st.subheader("Locate and verify a premises")
+if not view.empty:
+    choices = view.head(1500).copy()
+    choices["display"] = choices.apply(lambda r: f"EPL {r['epl']} — {r['premises_name']} — {r['full_address']}", axis=1)
+    selected_display = st.selectbox("Choose a premises", choices["display"].tolist())
+    selected = choices.loc[choices["display"].eq(selected_display)].iloc[0]
+    encoded = urllib.parse.quote(str(selected["full_address"]))
+    gmaps_url = f"https://www.google.com/maps/search/?api=1&query={encoded}"
+    six_url = f"https://maps.six.nsw.gov.au/clip/"
+    st.markdown(f"[Open this address in Google Maps]({gmaps_url}) · [Open SIX Maps]({six_url})")
+    if st.button("Find this premises using available address services"):
+        with st.spinner("Trying NSW address matching, then Google fallback if configured…"):
+            try:
+                result = geocode_with_fallback(selected["full_address"], selected["premises_name"], selected["street_address"], selected["suburb"], selected["postcode"], google_key)
+                current = pd.read_csv(COORD_FILE, dtype={"epl": str}) if COORD_FILE.exists() else pd.DataFrame(columns=["epl", "lat", "lon"])
+                current = current[current["epl"].astype(str) != str(selected["epl"])]
+                current = pd.concat([current, pd.DataFrame([{"epl": str(selected["epl"]), **result}])], ignore_index=True)
+                current.to_csv(COORD_FILE, index=False)
+                st.success(f"Matched via {result.get('geocode_source', 'address service')}: {result['lat']:.5f}, {result['lon']:.5f}")
+                st.warning(result["confidence"])
+                st.caption(f"Matched address: {result['matched_address']}")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not automatically match this address: {exc}")
+                st.info("Use Google Maps or SIX Maps above to identify the site, then add the verified coordinates in the manual coordinate fields below.")
+    if pd.notna(selected.get("lat")) and pd.notna(selected.get("lon")):
+        st.success(f"Saved location: {float(selected['lat']):.5f}, {float(selected['lon']):.5f}")
+        if str(selected.get("geocode_source", "")) == "Google Geocoding API":
+            st.caption("Google-derived coordinates are cached for up to 30 days under Google Maps Platform terms. Open the Google Maps link above to review this result.")
+        else:
+            m = folium.Map(location=[float(selected["lat"]), float(selected["lon"])], zoom_start=14)
+            folium.Marker([float(selected["lat"]), float(selected["lon"])], tooltip=f"EPL {selected['epl']}", popup=str(selected["full_address"])).add_to(m)
+            st_folium(m, use_container_width=True, height=350)
+    with st.expander("Enter coordinates verified on a map"):
+        lat_default = str(selected["lat"]) if pd.notna(selected.get("lat")) else ""
+        lon_default = str(selected["lon"]) if pd.notna(selected.get("lon")) else ""
+        lat_text = st.text_input("Latitude", value=lat_default, placeholder="e.g. -33.868800")
+        lon_text = st.text_input("Longitude", value=lon_default, placeholder="e.g. 151.209300")
+        if st.button("Save manually verified coordinates"):
+            try:
+                lat_in, lon_in = float(lat_text), float(lon_text)
+                if not (-45 <= lat_in <= -28 and 140 <= lon_in <= 160):
+                    raise ValueError("Coordinates must fall within the NSW/Australia bounding range.")
+                current = pd.read_csv(COORD_FILE, dtype={"epl": str}) if COORD_FILE.exists() else pd.DataFrame(columns=["epl", "lat", "lon"])
+                current = current[current["epl"].astype(str) != str(selected["epl"])]
+                manual = {"epl": str(selected["epl"]), "lat": lat_in, "lon": lon_in, "matched_address": selected["full_address"], "geocode_confidence": "Officer manually verified", "match_type": "Manual map pin", "geocode_source": "Manual map verification"}
+                pd.concat([current, pd.DataFrame([manual])], ignore_index=True).to_csv(COORD_FILE, index=False)
+                st.success("Coordinates saved.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Please enter valid NSW coordinates: {exc}")
+
+st.subheader("Bulk address matching")
+not_located = premises[premises["lat"].isna() | premises["lon"].isna()].copy()
+st.write(f"**{len(not_located):,}** premises still need coordinates.")
+if not not_located.empty:
+    batch_size = st.number_input("Addresses to process in this run", 10, 500, 100, 10)
+    st.caption("Tries NSW SIX first, then Google Geocoding if an API key is configured. Review low-confidence results before relying on them.")
+    if st.button("Geocode next batch"):
+        current = pd.read_csv(COORD_FILE, dtype={"epl": str}) if COORD_FILE.exists() else pd.DataFrame(columns=["epl", "lat", "lon"])
+        done = set(current.get("epl", pd.Series(dtype=str)).astype(str))
+        batch = not_located[~not_located["epl"].astype(str).isin(done)].head(int(batch_size))
+        successes, failures = [], []
+        progress, status = st.progress(0), st.empty()
+        for i, (_, site) in enumerate(batch.iterrows(), 1):
+            status.write(f"Matching EPL {site['epl']} ({i}/{len(batch)})")
+            try:
+                res = geocode_with_fallback(site["full_address"], site["premises_name"], site["street_address"], site["suburb"], site["postcode"], google_key)
+                successes.append({"epl": str(site["epl"]), **res})
+            except Exception as exc:
+                failures.append({"EPL": str(site["epl"]), "Premises": site["premises_name"], "Address": site["full_address"], "Reason": str(exc)})
+            progress.progress(i / max(1, len(batch)))
+            time.sleep(0.15)
+        if successes:
+            current = pd.concat([current[~current["epl"].astype(str).isin({x["epl"] for x in successes})], pd.DataFrame(successes)], ignore_index=True)
+            current.to_csv(COORD_FILE, index=False)
+        status.empty(); progress.empty()
+        st.success(f"Saved {len(successes)} matches; {len(failures)} failed.")
+        if failures: st.dataframe(pd.DataFrame(failures), use_container_width=True, hide_index=True)
+        st.info("Reload the page to update the remaining count.")
+
+# Forecast routine: deduplicate exact coordinate pairs, limit concurrency, retry transient failures.
+@st.cache_data(ttl=20 * 60, show_spinner=False)
+def cached_forecast_batch(locations, wind_threshold, gust_threshold):
+    """Cache successful 50-location batch responses for 20 minutes."""
+    return fetch_wind_forecasts_batch(locations, wind_threshold, gust_threshold, retries=3)
+
+def run_forecast_checks(located_df, wind_threshold, gust_threshold, progress_bar=None, status_box=None):
+    """Fetch forecasts in batches, then associate each location's result with its EPLs."""
+    work = located_df.copy()
+    work["_lat_key"] = pd.to_numeric(work["lat"], errors="coerce").round(5)
+    work["_lon_key"] = pd.to_numeric(work["lon"], errors="coerce").round(5)
+    groups = list(work.groupby(["_lat_key", "_lon_key"], dropna=True))
+    locations = [tuple(map(float, key)) for key, _ in groups]
+    batches = [locations[i:i + 50] for i in range(0, len(locations), 50)]
+    forecast_by_key, errors = {}, []
+
+    def check(batch):
+        try:
+            return cached_forecast_batch(tuple(batch), int(wind_threshold), int(gust_threshold)), None
+        except Exception as exc:
+            return None, (batch, str(exc))
+
+    completed = 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(check, batch) for batch in batches]
+        for future in as_completed(futures):
+            result, error = future.result()
+            completed += 1
+            if result is not None:
+                forecast_by_key.update(result)
+            if error:
+                failed_batch, message = error
+                related = work[work.apply(lambda r: (r["_lat_key"], r["_lon_key"]) in set(failed_batch), axis=1)]
+                epls = ", ".join(related["epl"].astype(str).tolist())
+                errors.append(f"EPL(s) {epls}: {message}")
+            if progress_bar is not None: progress_bar.progress(completed / max(1, len(batches)))
+            if status_box is not None:
+                status_box.write(f"Forecast batches {completed:,}/{len(batches):,} · {len(errors):,} batch(es) failed after retries")
+
+    all_alerts = []
+    for _, site in work.iterrows():
+        key = (float(site["_lat_key"]), float(site["_lon_key"]))
+        result = forecast_by_key.get(key)
+        if result is not None and not result.empty:
+            rows = result.copy()
+            rows.insert(0, "EPL", str(site["epl"]))
+            rows.insert(1, "Premises", str(site["premises_name"]))
+            rows.insert(2, "Suburb", str(site["suburb"]))
+            rows.insert(3, "LGA", str(site["lga"]))
+            all_alerts.append(rows)
+    alerts = pd.concat(all_alerts, ignore_index=True) if all_alerts else pd.DataFrame()
+    successful = len(forecast_by_key)
+    stats = {"premises": len(work), "unique_locations": len(locations), "successful_locations": successful,
+             "failed_locations": len(locations) - successful, "request_batches": len(batches)}
+    return alerts, errors, stats
+
+st.subheader("Upcoming wind alerts — next 72 hours")
+st.caption(f"Alert if sustained wind ≥ {wind_threshold} km/h OR gusts ≥ {gust_threshold} km/h. Only geocoded premises are checked. Forecast checks run concurrently with a progress counter.")
+located = premises[premises["lat"].notna() & premises["lon"].notna()].copy()
+if located.empty:
+    st.info("No premises have coordinates yet.")
+else:
+    st.write(f"**{len(located):,}** premises are eligible for forecast checks.")
+    st.caption("The supplied coordinate file has been imported. Existing EPL-linked coordinates and their match metadata are retained.")
+    manual_check = st.button("Check wind forecasts now", type="primary")
+    should_check = manual_check or (auto_monitor and st.session_state.get("_last_auto_tick") != auto_tick)
+    if should_check:
+        progress_bar = st.progress(0.0)
+        status_box = st.empty()
+        alerts, errors, stats = run_forecast_checks(located, wind_threshold, gust_threshold, progress_bar, status_box)
+        st.session_state["wind_check_stats"] = stats
+        progress_bar.progress(1.0)
+        status_box.success(f"Forecast check finished: {stats['successful_locations']:,}/{stats['unique_locations']:,} unique forecast locations succeeded; results applied to {stats['premises']:,} premises.")
+        st.session_state["wind_alerts"] = alerts
+        st.session_state["wind_alert_errors"] = errors
+        st.session_state["wind_checked_at"] = datetime.now().astimezone().strftime("%d %b %Y %H:%M %Z")
+        st.session_state["_last_auto_tick"] = auto_tick
+        if email_enabled and not alerts.empty:
+            log = pd.read_csv(ALERT_LOG) if ALERT_LOG.exists() else pd.DataFrame(columns=["alert_key"])
+            sent = set(log.get("alert_key", pd.Series(dtype=str)).astype(str))
+            new_rows = []
+            for _, row in alerts.iterrows():
+                key = "|".join(str(row.get(c, "")) for c in ["EPL", "Forecast time (Sydney)", "Alert triggered by"])
+                if key not in sent:
+                    new_rows.append((key, row.to_dict()))
+            if new_rows:
+                try:
+                    send_alert_email(pd.DataFrame([r for _, r in new_rows]), smtp_cfg)
+                    updated = pd.concat([log, pd.DataFrame([{"alert_key": k} for k, _ in new_rows])], ignore_index=True).drop_duplicates("alert_key")
+                    updated.to_csv(ALERT_LOG, index=False)
+                    st.session_state["email_status"] = f"Emailed {len(new_rows)} new alert rows."
+                except Exception as exc:
+                    st.session_state["email_status"] = f"Email sending failed: {exc}"
+    if "wind_checked_at" in st.session_state:
+        st.caption(f"Last forecast check: {st.session_state['wind_checked_at']}")
+        if st.session_state.get("email_status"): st.caption(st.session_state["email_status"])
+        alerts = st.session_state.get("wind_alerts", pd.DataFrame())
+        stats = st.session_state.get("wind_check_stats", {})
+        errors = st.session_state.get("wind_alert_errors", [])
+        if errors:
+            st.warning(f"Incomplete forecast coverage: {len(errors):,} coordinate group(s) failed even after retries. Failed locations are UNKNOWN, not clear/no-alert locations.")
+        if alerts.empty and not errors:
+            st.success("No threshold exceedances found in the last completed check.")
+        elif alerts.empty and errors:
+            st.info("No alerts were returned for successful locations. Failed locations remain unchecked; this is not an all-clear.")
+        else:
+            st.warning(f"{len(alerts):,} forecast time slots meet at least one threshold across all checked premises.")
+            # Replace numeric bearings with a 16-point compass direction.
+            if "Wind direction (°)" in alerts.columns:
+                def compass_direction(value):
+                    if pd.isna(value):
+                        return "Unknown"
+                    labels = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+                              "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+                    return labels[int((float(value) % 360 + 11.25) // 22.5) % 16]
+                alerts = alerts.copy()
+                alerts["Wind direction"] = alerts["Wind direction (°)"].apply(compass_direction)
+                alerts.drop(columns=["Wind direction (°)"], inplace=True)
+                st.session_state["wind_alerts"] = alerts
+            st.markdown("**Filter alerts by area**")
+            f1, f2 = st.columns(2)
+            suburb_values = sorted(alerts.get("Suburb", pd.Series(dtype=str)).dropna().astype(str).unique().tolist())
+            lga_values = sorted(alerts.get("LGA", pd.Series(dtype=str)).dropna().astype(str).unique().tolist())
+            chosen_suburbs = f1.multiselect("Suburb", suburb_values, placeholder="All suburbs")
+            chosen_lgas = f2.multiselect("Local government area (LGA)", lga_values, placeholder="All LGAs")
+            filtered_alerts = alerts.copy()
+            if chosen_suburbs:
+                filtered_alerts = filtered_alerts[filtered_alerts["Suburb"].astype(str).isin(chosen_suburbs)]
+            if chosen_lgas:
+                filtered_alerts = filtered_alerts[filtered_alerts["LGA"].astype(str).isin(chosen_lgas)]
+            st.write(f"Showing **{len(filtered_alerts):,}** of **{len(alerts):,}** alert time slots.")
+            display_cols = [c for c in ["EPL", "Premises", "Suburb", "LGA", "Forecast time (Sydney)", "Wind speed (km/h)", "Wind gust (km/h)", "Wind direction", "Alert triggered by"] if c in filtered_alerts.columns]
+            st.dataframe(filtered_alerts[display_cols], use_container_width=True, hide_index=True)
+            st.download_button("Download filtered alerts CSV", filtered_alerts.to_csv(index=False).encode(), "epawindwatch_alerts.csv", "text/csv")
+        if errors:
+            with st.expander(f"{len(errors)} forecast lookup errors after retries"): st.write("\n".join(errors))
+
+st.subheader("Important notes")
+st.markdown("""
+- Numerical wind forecasts come from Open-Meteo, not directly from BoM. BoM regional text forecasts are separate.
+- Automatic checks run only while this Streamlit application is open and your computer is awake. Closing the app or sleeping the Mac stops monitoring.
+- Email alerts require SMTP settings in `.streamlit/secrets.toml`. They are sent only for newly detected EPL/time/trigger combinations; the sent-alert log is stored locally.
+- Google Geocoding requires an API key and billing-enabled Google Cloud project for standard production use. Google-derived coordinates are cached for no more than 30 days and are not displayed on the non-Google map. Check your organisation's terms and approval before enabling it.
+- Google Maps and SIX Maps links are provided for manual verification. Map search results are not proof of the exact licence boundary or operational area.
+- Coordinates may represent an address point rather than the actual industrial site boundary. Review low-confidence and manually placed coordinates.
+- Forecast grid values are indicative, not on-site measurements. Alerts do not establish environmental harm or a licence breach.
+- Only premises with saved coordinates are checked. Current in-force licence status is not independently verified; no delicensed list is used.
+- v0.9 batches up to 50 unique coordinate pairs per Open-Meteo request, limits concurrency to four batch requests, and retries transient failures up to three times with backoff. A failed location is shown as unknown, never as an all-clear.
+- Successful forecast batches are cached by Streamlit for 20 minutes while the app process remains available; a restart or cache expiry may cause requests to be made again.
+""")

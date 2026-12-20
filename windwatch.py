@@ -1,0 +1,329 @@
+from pathlib import Path
+import re
+import requests
+import pandas as pd
+import xml.etree.ElementTree as ET
+import smtplib
+import time
+from email.message import EmailMessage
+from datetime import datetime, timedelta, timezone
+
+BOM_PUBLIC_FORECAST_XML_URL = "https://www.bom.gov.au/fwo/IDN11060.xml"
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+HEADERS = {"User-Agent": "EPA-WindWatch-local-prototype/0.6"}
+TIMEOUT = 30
+
+
+def _first_nonblank(series):
+    vals = series.dropna().astype(str).str.strip()
+    vals = vals[vals.ne("") & vals.str.lower().ne("nan")]
+    return vals.iloc[0] if len(vals) else ""
+
+
+def _join_unique(series):
+    vals = sorted({str(v).strip() for v in series.dropna() if str(v).strip() and str(v).lower() != "nan"})
+    return "; ".join(vals)
+
+
+def load_licence_register(path):
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Licence spreadsheet not found: {path}")
+    raw = pd.read_excel(path)
+    prepared_cols = ["EPL", "Licence Holder", "Premise Name", "Premise Address", "Premises Suburb", "Premises Postcode", "Local Govt Area", "Activities", "Review Due Date", "Issued date"]
+    if all(c in raw.columns for c in prepared_cols):
+        grouped = raw.copy()
+        epl_col, holder_col, name_col = "EPL", "Licence Holder", "Premise Name"
+        address_col, suburb_col, postcode_col = "Premise Address", "Premises Suburb", "Premises Postcode"
+        lga_col, activity_col = "Local Govt Area", "Activities"
+        review_col, issued_col = "Review Due Date", "Issued date"
+    else:
+        required = ["EPL", "Licence Holder", "Premise Name", "Premise Address", "State Code", "Suburb.1", "Postcode.1", "Local Govt Area", "Fee based activity", "Review Due Date", "Issued date"]
+        missing = [c for c in required if c not in raw.columns]
+        if missing:
+            raise ValueError(f"Spreadsheet is missing expected columns: {missing}")
+        nsw = raw[raw["State Code"].astype(str).str.upper().str.strip().eq("NSW")].copy()
+        grouped = nsw.groupby("EPL", dropna=False).agg({"Licence Holder": _first_nonblank, "Premise Name": _first_nonblank, "Premise Address": _first_nonblank, "Suburb.1": _first_nonblank, "Postcode.1": _first_nonblank, "Local Govt Area": _first_nonblank, "Fee based activity": _join_unique, "Review Due Date": "max", "Issued date": "min"}).reset_index()
+        epl_col, holder_col, name_col = "EPL", "Licence Holder", "Premise Name"
+        address_col, suburb_col, postcode_col = "Premise Address", "Suburb.1", "Postcode.1"
+        lga_col, activity_col = "Local Govt Area", "Fee based activity"
+        review_col, issued_col = "Review Due Date", "Issued date"
+
+    out = pd.DataFrame({
+        "epl": grouped[epl_col].astype(str), "licence_holder": grouped[holder_col],
+        "premises_name": grouped[name_col], "street_address": grouped[address_col],
+        "suburb": grouped[suburb_col], "postcode": grouped[postcode_col].astype(str).str.replace(r"\.0$", "", regex=True),
+        "lga": grouped[lga_col], "activities": grouped[activity_col],
+        "review_due_date": grouped[review_col], "issued_date": grouped[issued_col],
+    })
+
+    def build_full_address(row):
+        street = str(row["street_address"]).strip() if pd.notna(row["street_address"]) else ""
+        suburb = str(row["suburb"]).strip() if pd.notna(row["suburb"]) else ""
+        postcode = str(row["postcode"]).strip() if pd.notna(row["postcode"]) else ""
+        address = re.sub(r"\s+", " ", street).strip(" ,")
+        if suburb and suburb.casefold() not in address.casefold():
+            address = ", ".join(x for x in [address, suburb] if x)
+        if postcode and postcode not in address:
+            address = ", ".join(x for x in [address, postcode] if x)
+        address = re.sub(r",?\s*NSW\b", "", address, flags=re.IGNORECASE).strip(" ,")
+        return ", ".join(x for x in [address, "NSW", "Australia"] if x)
+
+    out["full_address"] = out.apply(build_full_address, axis=1)
+    out["source_status_note"] = "Present in supplied full list of licences issued; current status not independently verified"
+    out["lat"] = pd.NA
+    out["lon"] = pd.NA
+    return out.sort_values("epl").reset_index(drop=True)
+
+
+def load_bom_public_forecast_text():
+    response = requests.get(BOM_PUBLIC_FORECAST_XML_URL, headers=HEADERS, timeout=TIMEOUT)
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+    def lname(tag):
+        return tag.rsplit("}", 1)[-1].lower()
+    rows = []
+    for area in root.iter():
+        if lname(area.tag) != "area":
+            continue
+        attrs = {k.lower(): v for k, v in area.attrib.items()}
+        area_name = attrs.get("description") or attrs.get("aac") or "NSW forecast area"
+        aac = attrs.get("aac", "")
+        for period in list(area):
+            if lname(period.tag) != "forecast-period":
+                continue
+            pattrs = {k.lower(): v for k, v in period.attrib.items()}
+            texts = []
+            for node in period.iter():
+                if lname(node.tag) == "text" and node.text and node.text.strip():
+                    typ = next((v for k, v in node.attrib.items() if k.lower() == "type"), "forecast")
+                    texts.append((typ, node.text.strip()))
+            forecast = " ".join(dict.fromkeys(t for typ, t in texts if typ.lower() in ("forecast", "precis")))
+            if not forecast:
+                forecast = " ".join(dict.fromkeys(t for _, t in texts))
+            if forecast:
+                rows.append({"Forecast area": area_name, "AAC": aac, "Start": pattrs.get("start-time-local", pattrs.get("start-time-utc", "")), "End": pattrs.get("end-time-local", pattrs.get("end-time-utc", "")), "Forecast": forecast})
+    if not rows:
+        raise RuntimeError("BoM feed was retrieved but no forecast periods were parsed.")
+    return pd.DataFrame(rows).drop_duplicates()
+
+
+def _address_parts(street_address, suburb, postcode):
+    """Parse common NSW register address formats into NSW Address Location fields."""
+    source = street_address
+    if source is None or pd.isna(source) or not str(source).strip():
+        source = ""
+    raw = re.sub(r"\s+", " ", str(source)).strip(" ,")
+    raw = re.sub(r"\bNSW\b.*$", "", raw, flags=re.IGNORECASE).strip(" ,")
+    raw = re.sub(r"\b\d{4}\b", "", raw).strip(" ,")
+    # Keep the street component before any comma; locality is supplied separately.
+    street = raw.split(",", 1)[0].strip()
+    street = re.sub(r"^(OFF|OPPOSITE|NEAR|CNR|CORNER OF)\s+", "", street, flags=re.IGNORECASE)
+    street = re.sub(r"\s+", " ", street).strip()
+    house = ""
+    m = re.match(r"^(\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?)\s+(.+)$", street)
+    if m:
+        house, street = m.group(1), m.group(2)
+    road_types = {
+        "ROAD":"Road", "RD":"Road", "STREET":"Street", "ST":"Street", "AVENUE":"Avenue", "AVE":"Avenue",
+        "DRIVE":"Drive", "DR":"Drive", "HIGHWAY":"Highway", "HWY":"Highway", "PARADE":"Parade", "PDE":"Parade",
+        "BOULEVARD":"Boulevard", "BLVD":"Boulevard", "CRESCENT":"Crescent", "CRES":"Crescent", "CCT":"Circuit",
+        "CIRCUIT":"Circuit", "COURT":"Court", "CT":"Court", "LANE":"Lane", "LN":"Lane", "PLACE":"Place",
+        "PL":"Place", "TERRACE":"Terrace", "TCE":"Terrace", "WAY":"Way", "TRACK":"Track", "TRAIL":"Trail",
+        "HIGHWAY":"Highway", "ESPLANADE":"Esplanade", "ESP":"Esplanade", "PARADE":"Parade"
+    }
+    words = street.split()
+    road_type = ""
+    if words and words[-1].upper().rstrip(".") in road_types:
+        road_type = road_types[words[-1].upper().rstrip(".")]
+        words = words[:-1]
+    road_name = " ".join(words).strip()
+    return house, road_name, road_type, re.sub(r"\s+", " ", str(suburb or "")).strip(" ,"), re.sub(r"\.0$", "", str(postcode or "")).strip()
+
+
+def geocode_address(address, premises_name="", street_address="", suburb="", postcode=""):
+    """Resolve an NSW address using the NSW Government Address Location Service."""
+    url = "https://mapsq.six.nsw.gov.au/services/public/Address_Location"
+    candidate_address = street_address
+    if candidate_address is None or pd.isna(candidate_address) or not str(candidate_address).strip():
+        candidate_address = address
+    house, road, road_type, locality, postal = _address_parts(candidate_address, suburb, postcode)
+    if not road:
+        raise ValueError("The street/road name could not be identified from this address.")
+    params = {"roadName": road, "projection": "EPSG:4326"}
+    if house:
+        params["houseNumber"] = house
+    if road_type:
+        params["roadType"] = road_type
+    if locality:
+        params["suburb"] = locality
+    if postal:
+        params["postCode"] = postal
+    if not locality and not postal:
+        raise ValueError("A suburb or postcode is required for the NSW address lookup.")
+    response = requests.get(url, params=params, headers=HEADERS, timeout=TIMEOUT)
+    response.raise_for_status()
+    payload = response.json()
+    result = payload.get("addressResult", {})
+    addresses = result.get("addresses", []) or []
+    if not addresses:
+        raise ValueError(result.get("errMsg") or "No matching NSW address was returned.")
+    # Prefer an exact house-number match and the requested locality/postcode.
+    def rank(item):
+        score = 0
+        if house and str(item.get("houseNumberString", "")).casefold() == house.casefold(): score += 4
+        if locality and str(item.get("suburbName", "")).casefold() == locality.casefold(): score += 2
+        if postal and str(item.get("postCode", "")) == postal: score += 2
+        if road.casefold() == str(item.get("roadName", "")).casefold(): score += 2
+        return score
+    match = sorted(addresses, key=rank, reverse=True)[0]
+    point = match.get("addressPoint") or {}
+    lat, lon = point.get("centreY"), point.get("centreX")
+    if lat is None or lon is None:
+        raise ValueError("The NSW service returned an address without coordinates.")
+    exact_number = bool(house and str(match.get("houseNumberString", "")).casefold() == house.casefold())
+    confidence = "High — street address match" if exact_number else "Medium — road/locality match; site entrance may differ"
+    return {"lat": float(lat), "lon": float(lon), "matched_address": match.get("shortAddressString") or match.get("addressString", ""), "confidence": confidence, "match_type": match.get("addressType", ""), "search_method": "; ".join(result.get("searchMethod", {}).get("methodDescriptions", []))}
+
+
+
+def geocode_with_fallback(address, premises_name="", street_address="", suburb="", postcode="", google_api_key=""):
+    """Try NSW SIX Address Location first, then Google Geocoding if configured."""
+    errors = []
+    try:
+        result = geocode_address(address, premises_name, street_address, suburb, postcode)
+        result["geocode_source"] = "NSW SIX Address Location"
+        return result
+    except Exception as exc:
+        errors.append(f"NSW SIX: {exc}")
+    if google_api_key:
+        query = ", ".join(x for x in [str(street_address or address or "").strip(), str(suburb or "").strip(), str(postcode or "").strip(), "NSW", "Australia"] if x and x.lower() != "nan")
+        response = requests.get("https://maps.googleapis.com/maps/api/geocode/json", params={"address": query, "key": google_api_key, "region": "au"}, headers=HEADERS, timeout=TIMEOUT)
+        response.raise_for_status()
+        payload = response.json()
+        results = payload.get("results", [])
+        if results and payload.get("status") == "OK":
+            best = results[0]
+            loc = best.get("geometry", {}).get("location", {})
+            if "lat" in loc and "lng" in loc:
+                expiry = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+                return {"lat": float(loc["lat"]), "lon": float(loc["lng"]), "matched_address": best.get("formatted_address", query), "confidence": "Google result — officer verification recommended", "match_type": ", ".join(best.get("types", [])), "search_method": "Google Geocoding API fallback", "geocode_source": "Google Geocoding API", "coordinate_expires_at": expiry}
+        errors.append(f"Google Geocoding: {payload.get('status', 'no result')} — {payload.get('error_message', 'No matching address')}")
+    raise ValueError("; ".join(errors) + (". Add a Google Geocoding API key in Streamlit secrets to enable Google fallback." if not google_api_key else ""))
+
+
+def send_alert_email(alert_rows, smtp_config):
+    """Send a compact alert email. Returns True on successful SMTP delivery."""
+    required = ["host", "port", "username", "password", "sender", "recipient"]
+    missing = [k for k in required if not smtp_config.get(k)]
+    if missing:
+        raise ValueError("Email settings missing: " + ", ".join(missing))
+    msg = EmailMessage()
+    msg["Subject"] = f"EPA WindWatch: {len(alert_rows)} new wind alert(s)"
+    msg["From"] = smtp_config["sender"]
+    msg["To"] = smtp_config["recipient"]
+    cols = [c for c in ["EPL", "Premises", "Suburb", "Forecast time (Sydney)", "Wind speed (km/h)", "Wind gust (km/h)", "Wind direction (°)", "Alert triggered by"] if c in alert_rows.columns]
+    msg.set_content("New forecast threshold exceedances were detected by EPA WindWatch.\n\n" + alert_rows[cols].to_string(index=False) + "\n\nThese are forecast screening alerts, not findings of environmental harm or licence non-compliance.")
+    with smtplib.SMTP(smtp_config["host"], int(smtp_config["port"]), timeout=30) as server:
+        server.starttls()
+        server.login(smtp_config["username"], smtp_config["password"])
+        server.send_message(msg)
+    return True
+
+def fetch_wind_forecast(latitude, longitude, wind_threshold, gust_threshold, retries=3):
+    """Fetch 72-hour hourly wind forecasts with bounded retries and backoff."""
+    params = {
+        "latitude": float(latitude), "longitude": float(longitude),
+        "hourly": "wind_speed_10m,wind_gusts_10m,wind_direction_10m",
+        "forecast_hours": 72, "timezone": "Australia/Sydney", "wind_speed_unit": "kmh",
+    }
+    last_error = None
+    for attempt in range(retries + 1):
+        try:
+            response = requests.get(OPEN_METEO_URL, params=params, headers=HEADERS, timeout=(10, 45))
+            if response.status_code in (429, 500, 502, 503, 504):
+                response.raise_for_status()
+            response.raise_for_status()
+            payload = response.json()
+            hourly = payload.get("hourly", {})
+            required = ["time", "wind_speed_10m", "wind_gusts_10m", "wind_direction_10m"]
+            if any(k not in hourly for k in required):
+                raise RuntimeError("Forecast response did not include all requested wind fields.")
+            rows = []
+            for i, stamp in enumerate(hourly["time"]):
+                speed, gust = hourly["wind_speed_10m"][i], hourly["wind_gusts_10m"][i]
+                direction = hourly["wind_direction_10m"][i]
+                if speed is None or gust is None:
+                    continue
+                speed_hit, gust_hit = float(speed) >= float(wind_threshold), float(gust) >= float(gust_threshold)
+                if speed_hit or gust_hit:
+                    triggers = []
+                    if speed_hit: triggers.append("Wind speed")
+                    if gust_hit: triggers.append("Wind gust")
+                    rows.append({"Forecast time (Sydney)": stamp, "Wind speed (km/h)": round(float(speed), 1),
+                                 "Wind gust (km/h)": round(float(gust), 1), "Wind direction (°)": direction,
+                                 "Alert triggered by": " + ".join(triggers)})
+            return pd.DataFrame(rows), payload.get("timezone", "Australia/Sydney"), payload.get("latitude"), payload.get("longitude")
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            last_error = exc
+            if attempt < retries:
+                # 1, 2, then 4 seconds; no aggressive retry storm.
+                time.sleep(2 ** attempt)
+    raise RuntimeError(f"Open-Meteo request failed after {retries + 1} attempts: {last_error}")
+
+
+def _alerts_from_hourly(payload, wind_threshold, gust_threshold):
+    hourly = payload.get("hourly", {})
+    required = ["time", "wind_speed_10m", "wind_gusts_10m", "wind_direction_10m"]
+    if any(k not in hourly for k in required):
+        raise RuntimeError("Forecast response did not include all requested wind fields.")
+    rows = []
+    for i, stamp in enumerate(hourly["time"]):
+        speed, gust = hourly["wind_speed_10m"][i], hourly["wind_gusts_10m"][i]
+        direction = hourly["wind_direction_10m"][i]
+        if speed is None or gust is None:
+            continue
+        speed_hit = float(speed) >= float(wind_threshold)
+        gust_hit = float(gust) >= float(gust_threshold)
+        if speed_hit or gust_hit:
+            triggers = []
+            if speed_hit: triggers.append("Wind speed")
+            if gust_hit: triggers.append("Wind gust")
+            rows.append({"Forecast time (Sydney)": stamp, "Wind speed (km/h)": round(float(speed), 1),
+                         "Wind gust (km/h)": round(float(gust), 1), "Wind direction (°)": direction,
+                         "Alert triggered by": " + ".join(triggers)})
+    return pd.DataFrame(rows)
+
+
+def fetch_wind_forecasts_batch(locations, wind_threshold, gust_threshold, retries=3):
+    """Fetch up to 50 distinct locations in one Open-Meteo call; return {coordinate: alerts_df}."""
+    locations = [(float(lat), float(lon)) for lat, lon in locations]
+    if not locations:
+        return {}
+    if len(locations) > 50:
+        raise ValueError("A forecast batch may contain at most 50 locations.")
+    params = {
+        "latitude": ",".join(f"{lat:.5f}" for lat, _ in locations),
+        "longitude": ",".join(f"{lon:.5f}" for _, lon in locations),
+        "hourly": "wind_speed_10m,wind_gusts_10m,wind_direction_10m",
+        "forecast_hours": 72, "timezone": "Australia/Sydney", "wind_speed_unit": "kmh",
+    }
+    last_error = None
+    for attempt in range(retries + 1):
+        try:
+            response = requests.get(OPEN_METEO_URL, params=params, headers=HEADERS, timeout=(10, 60))
+            response.raise_for_status()
+            payload = response.json()
+            payloads = payload if isinstance(payload, list) else [payload]
+            if len(payloads) != len(locations):
+                raise RuntimeError(f"Open-Meteo returned {len(payloads)} location result(s) for {len(locations)} requested locations.")
+            output = {}
+            for requested, item in zip(locations, payloads):
+                # Keep the exact requested key; returned coordinates may be grid-snapped.
+                output[requested] = _alerts_from_hourly(item, wind_threshold, gust_threshold)
+            return output
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            last_error = exc
+            if attempt < retries:
+                time.sleep(2 ** attempt)
+    raise RuntimeError(f"Open-Meteo batch failed after {retries + 1} attempts: {last_error}")
