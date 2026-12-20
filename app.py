@@ -18,8 +18,8 @@ st.title("🌬️ EPA WindWatch v0.9")
 st.caption("Automated early-warning screening for forecast windy conditions at NSW EPL premises")
 ROOT = Path(__file__).parent
 DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
-COORD_FILE = ROOT / "data" / "geocoded_premises.csv"
-ALERT_LOG = ROOT / "data" / "sent_alert_keys.csv"
+COORD_FILE = ROOT / "geocoded_premises.csv"
+ALERT_LOG = ROOT / "sent_alert_keys.csv"
 
 # Optional configuration. Keep secrets out of source code.
 def secret(section, key, default=""):
