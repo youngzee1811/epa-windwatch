@@ -17,7 +17,7 @@ st.set_page_config(page_title="EPA WindWatch", page_icon="🌬️", layout="wide
 st.title("🌬️ EPA WindWatch v0.9")
 st.caption("Automated early-warning screening for forecast windy conditions at NSW EPL premises")
 ROOT = Path(__file__).parent
-DATA_FILE = ROOT / "data" / "epawindwatch_issued_list_nsw.xlsx"
+DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
 COORD_FILE = ROOT / "data" / "geocoded_premises.csv"
 ALERT_LOG = ROOT / "data" / "sent_alert_keys.csv"
 
