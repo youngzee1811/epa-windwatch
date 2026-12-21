@@ -11,10 +11,11 @@ from streamlit_folium import st_folium
 from streamlit_autorefresh import st_autorefresh
 
 from windwatch import (load_licence_register, load_bom_public_forecast_text,
-                       geocode_with_fallback, fetch_wind_forecast, fetch_wind_forecasts_batch, send_alert_email)
+                       geocode_with_fallback, fetch_wind_forecast, fetch_wind_forecasts_batch,
+                       send_alert_email, fetch_purpleair_sensors, haversine_distances_km)
 
 st.set_page_config(page_title="EPA WindWatch", page_icon="🌬️", layout="wide")
-st.title("🌬️ EPA WindWatch v0.9")
+st.title("🌬️ EPA WindWatch v1.0")
 st.caption("Automated early-warning screening for forecast windy conditions at NSW EPL premises")
 ROOT = Path(__file__).parent
 DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
@@ -29,6 +30,10 @@ def secret(section, key, default=""):
         return default
 
 google_key = secret("geocoding", "google_api_key", "")
+try:
+    purpleair_key = st.secrets.get("PURPLEAIR_API_KEY", "")
+except Exception:
+    purpleair_key = ""
 smtp_cfg = {k: secret("email", k, "") for k in ["host", "port", "username", "password", "sender", "recipient"]}
 email_ready = all(smtp_cfg.values())
 
@@ -329,6 +334,133 @@ else:
             st.download_button("Download filtered alerts CSV", filtered_alerts.to_csv(index=False).encode(), "epawindwatch_alerts.csv", "text/csv")
         if errors:
             with st.expander(f"{len(errors)} forecast lookup errors after retries"): st.write("\n".join(errors))
+
+
+st.divider()
+st.subheader("PurpleAir air quality intelligence")
+st.caption("Public outdoor PurpleAir sensor observations across NSW, alongside EPL premises. PM2.5 readings are supplementary screening information, not regulatory monitoring or proof of source.")
+
+def purpleair_colour(value):
+    # Visual display bands only; these are not health categories or regulatory thresholds.
+    if pd.isna(value): return "#808080"
+    if value < 5: return "#2b83ba"
+    if value < 15: return "#abdda4"
+    if value < 25: return "#fdae61"
+    return "#d7191c"
+
+if not purpleair_key:
+    st.info('PurpleAir is not connected. Add `PURPLEAIR_API_KEY = "..."` to Streamlit Community Cloud → Manage app → Settings → Secrets.')
+else:
+    @st.cache_data(ttl=10 * 60, show_spinner=False)
+    def cached_purpleair_sensors(_api_key, max_age_seconds=604800):
+        # Leading underscore prevents the secret itself being used as a cache-key component.
+        return fetch_purpleair_sensors(_api_key, max_age=max_age_seconds)
+
+    ptab_map, ptab_near = st.tabs(["NSW statewide sensor map", "Sensors near an EPL premises"])
+    with ptab_map:
+        st.caption("Outdoor sensors reporting within the last 7 days are requested. Check each sensor's last-reported time; old readings may be stale.")
+        if st.button("Refresh PurpleAir sensor data", key="refresh_purpleair_statewide"):
+            cached_purpleair_sensors.clear()
+        try:
+            with st.spinner("Loading public outdoor PurpleAir sensors across NSW…"):
+                pa_sensors = cached_purpleair_sensors(purpleair_key)
+            if pa_sensors.empty:
+                st.warning("PurpleAir returned no outdoor sensors in the NSW map area.")
+            else:
+                now_utc = pd.Timestamp.now(tz="UTC")
+                pa_sensors = pa_sensors.copy()
+                pa_sensors["reported_at"] = pd.to_datetime(pa_sensors.get("last_seen"), unit="s", utc=True, errors="coerce")
+                pa_sensors["age_hours"] = (now_utc - pa_sensors["reported_at"]).dt.total_seconds() / 3600
+                pa_sensors["PM2.5 (µg/m³)"] = pd.to_numeric(pa_sensors.get("pm2.5_atm"), errors="coerce")
+                st.metric("Outdoor sensors returned", f"{len(pa_sensors):,}")
+                st.caption("Marker colours are visual concentration bands only, not health categories or regulatory thresholds.")
+                sensor_map = folium.Map(location=[-32.4, 147.0], zoom_start=5, tiles="OpenStreetMap")
+                for _, sensor in pa_sensors.iterrows():
+                    pm = sensor.get("PM2.5 (µg/m³)")
+                    seen = sensor.get("reported_at")
+                    seen_text = seen.strftime("%d %b %Y %H:%M UTC") if pd.notna(seen) else "Unknown"
+                    age_text = f"{float(sensor['age_hours']):.1f} hours ago" if pd.notna(sensor.get("age_hours")) else "Unknown"
+                    pm_text = f"{float(pm):.1f} µg/m³" if pd.notna(pm) else "Not available"
+                    popup = folium.Popup(
+                        f"<b>{sensor.get('name', 'PurpleAir sensor')}</b><br>"
+                        f"Sensor ID: {sensor.get('sensor_index', 'Unknown')}<br>"
+                        f"PM2.5: {pm_text}<br>Last reported: {seen_text}<br>Age: {age_text}",
+                        max_width=300
+                    )
+                    folium.CircleMarker(
+                        [float(sensor["latitude"]), float(sensor["longitude"])],
+                        radius=5, color=purpleair_colour(pm), fill=True, fill_opacity=0.8,
+                        weight=1, popup=popup
+                    ).add_to(sensor_map)
+                st_folium(sensor_map, use_container_width=True, height=560, key="purpleair_nsw_map")
+                show_cols = ["sensor_index", "name", "latitude", "longitude", "PM2.5 (µg/m³)", "reported_at", "age_hours"]
+                st.dataframe(pa_sensors[show_cols].sort_values("age_hours", na_position="last"), use_container_width=True, hide_index=True)
+                st.caption("Source: PurpleAir public sensor API. Sensor density and availability vary. These readings are not equivalent to regulatory reference monitoring.")
+        except Exception as exc:
+            st.error(f"Could not load PurpleAir data: {exc}")
+
+    with ptab_near:
+        located_for_pa = premises[premises["lat"].notna() & premises["lon"].notna()].copy()
+        if located_for_pa.empty:
+            st.info("No EPL premises currently have saved coordinates.")
+        else:
+            pa_choices = located_for_pa.copy()
+            pa_choices["display"] = pa_choices.apply(
+                lambda r: f"EPL {r['epl']} — {r['premises_name']} — {r['full_address']}", axis=1
+            )
+            pa_selected_display = st.selectbox("Select an EPL premises", pa_choices["display"].tolist(), key="purpleair_epl_select")
+            pa_selected = pa_choices.loc[pa_choices["display"].eq(pa_selected_display)].iloc[0]
+            pa_radius = st.radio("Search radius", [5, 10], horizontal=True, format_func=lambda x: f"{x} km", key="purpleair_radius")
+            try:
+                with st.spinner("Finding nearby PurpleAir sensors…"):
+                    nearby_source = cached_purpleair_sensors(purpleair_key)
+                if nearby_source.empty:
+                    st.info("No PurpleAir outdoor sensors were returned for NSW.")
+                else:
+                    nearby_source = nearby_source.copy()
+                    nearby_source["distance_km"] = haversine_distances_km(
+                        pa_selected["lat"], pa_selected["lon"],
+                        nearby_source["latitude"], nearby_source["longitude"]
+                    )
+                    nearby = nearby_source[nearby_source["distance_km"] <= float(pa_radius)].copy()
+                    nearby["Last reported (UTC)"] = pd.to_datetime(nearby.get("last_seen"), unit="s", utc=True, errors="coerce")
+                    nearby["Age (hours)"] = (pd.Timestamp.now(tz="UTC") - nearby["Last reported (UTC)"]).dt.total_seconds() / 3600
+                    nearby["PM2.5 (µg/m³)"] = pd.to_numeric(nearby.get("pm2.5_atm"), errors="coerce")
+                    nearby.sort_values("distance_km", inplace=True)
+                    st.write(f"**{len(nearby):,}** outdoor sensor(s) found within {pa_radius} km.")
+                    if nearby.empty:
+                        st.info("No PurpleAir outdoor sensors were found within this radius. Try 10 km.")
+                    else:
+                        nearby_cols = ["sensor_index", "name", "distance_km", "PM2.5 (µg/m³)", "Last reported (UTC)", "Age (hours)"]
+                        st.dataframe(nearby[nearby_cols].round({"distance_km": 2, "PM2.5 (µg/m³)": 1, "Age (hours)": 1}), use_container_width=True, hide_index=True)
+                    near_map = folium.Map(location=[float(pa_selected["lat"]), float(pa_selected["lon"])], zoom_start=12)
+                    folium.Marker(
+                        [float(pa_selected["lat"]), float(pa_selected["lon"])],
+                        tooltip=f"EPL {pa_selected['epl']} – premises location",
+                        popup=str(pa_selected["full_address"]),
+                        icon=folium.Icon(color="blue", icon="industry", prefix="fa")
+                    ).add_to(near_map)
+                    for _, sensor in nearby.iterrows():
+                        pm = sensor.get("PM2.5 (µg/m³)")
+                        seen = sensor.get("Last reported (UTC)")
+                        seen_text = seen.strftime("%d %b %Y %H:%M UTC") if pd.notna(seen) else "Unknown"
+                        pm_text = f"{float(pm):.1f} µg/m³" if pd.notna(pm) else "unavailable"
+                        popup = folium.Popup(
+                            f"<b>{sensor.get('name', 'PurpleAir sensor')}</b><br>"
+                            f"Distance: {sensor['distance_km']:.2f} km<br>"
+                            f"PM2.5: {pm_text}<br>Last reported: {seen_text}",
+                            max_width=300
+                        )
+                        folium.CircleMarker(
+                            [float(sensor["latitude"]), float(sensor["longitude"])],
+                            radius=6, color=purpleair_colour(pm), fill=True, fill_opacity=0.85,
+                            popup=popup
+                        ).add_to(near_map)
+                    st_folium(near_map, use_container_width=True, height=500, key="purpleair_nearby_map")
+                    st.caption("Distances are straight-line distances from the saved EPL coordinate, which may be an address point rather than the operational boundary.")
+            except Exception as exc:
+                st.error(f"Could not retrieve nearby PurpleAir sensors: {exc}")
+
 
 st.subheader("Important notes")
 st.markdown("""

@@ -327,3 +327,58 @@ def fetch_wind_forecasts_batch(locations, wind_threshold, gust_threshold, retrie
             if attempt < retries:
                 time.sleep(2 ** attempt)
     raise RuntimeError(f"Open-Meteo batch failed after {retries + 1} attempts: {last_error}")
+
+PURPLEAIR_SENSORS_URL = "https://api.purpleair.com/v1/sensors"
+
+
+def fetch_purpleair_sensors(api_key, max_age=604800, timeout=45):
+    """Fetch public outdoor PurpleAir sensors across mainland NSW."""
+    if not api_key or not str(api_key).strip():
+        raise ValueError("PurpleAir API key is not configured in Streamlit Secrets.")
+    fields = "sensor_index,name,latitude,longitude,pm2.5_atm,last_seen"
+    params = {
+        "fields": fields, "location_type": 0, "max_age": int(max_age),
+        "nwlat": -28.0, "nwlng": 140.9, "selat": -37.7, "selng": 154.0,
+    }
+    headers = {"X-API-Key": str(api_key).strip(), **HEADERS}
+    response = requests.get(PURPLEAIR_SENSORS_URL, params=params, headers=headers, timeout=(10, timeout))
+    if response.status_code == 401:
+        raise RuntimeError("PurpleAir rejected the API key (HTTP 401). Check that it is a READ key.")
+    if response.status_code == 403:
+        raise RuntimeError("PurpleAir denied this request (HTTP 403). Check key permissions and API points allowance.")
+    if response.status_code == 429:
+        raise RuntimeError("PurpleAir rate/points limit reached (HTTP 429). Try again later.")
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("error"):
+        raise RuntimeError(str(payload["error"]))
+    returned_fields, data = payload.get("fields", []), payload.get("data", [])
+    if not returned_fields:
+        return pd.DataFrame(columns=["sensor_index", "name", "latitude", "longitude", "pm2.5_atm", "last_seen"])
+    sensors = pd.DataFrame(data, columns=returned_fields)
+    if not {"latitude", "longitude"}.issubset(sensors.columns):
+        raise RuntimeError("PurpleAir response did not include sensor coordinates.")
+    for col in ["latitude", "longitude", "pm2.5_atm", "last_seen", "sensor_index"]:
+        if col in sensors.columns:
+            sensors[col] = pd.to_numeric(sensors[col], errors="coerce")
+    sensors = sensors.dropna(subset=["latitude", "longitude"]).copy()
+    sensors = sensors[
+        sensors["latitude"].between(-37.7, -28.0)
+        & sensors["longitude"].between(140.9, 154.0)
+    ].copy()
+    if "name" not in sensors.columns:
+        sensors["name"] = "PurpleAir sensor"
+    sensors["name"] = sensors["name"].fillna("PurpleAir sensor").astype(str)
+    return sensors.reset_index(drop=True)
+
+
+def haversine_distances_km(latitude, longitude, sensor_lats, sensor_lons):
+    """Vectorised great-circle distances from one coordinate to arrays of coordinates."""
+    import numpy as np
+    lat1, lon1 = np.radians(float(latitude)), np.radians(float(longitude))
+    lat2 = np.radians(pd.to_numeric(sensor_lats, errors="coerce").to_numpy(dtype=float))
+    lon2 = np.radians(pd.to_numeric(sensor_lons, errors="coerce").to_numpy(dtype=float))
+    dlat, dlon = lat2 - lat1, lon2 - lon1
+    a = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
+    return 6371.0 * 2.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+

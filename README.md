@@ -37,3 +37,17 @@ If the app uses Google Geocoding or SMTP, configure secrets in Streamlit Cloud's
 - Register entries are drawn from the supplied list of licences issued; current in-force status is not independently verified. No delicensed list is used.
 - Alerts are forecast screening prompts only. They do not establish environmental harm or a licence breach.
 - Automatic refresh/checks operate only while the app is running. Cloud sleep/restart behaviour and persistence must be considered before relying on it for continuous monitoring.
+
+
+## v1.0 PurpleAir integration
+- Adds an NSW-wide map of public outdoor PurpleAir sensors.
+- Adds 5 km / 10 km nearby-sensor lookup for a selected geocoded EPL premises.
+- Displays PM2.5, sensor ID, distance and last-reported time.
+- Requests only outdoor sensors (`location_type=0`) updated within the last seven days.
+- Caches sensor data for 10 minutes to reduce API usage.
+- Reads `PURPLEAIR_API_KEY` from Streamlit Community Cloud Secrets. Never commit the key to GitHub.
+- PurpleAir readings are indicative, supplementary observations; they do not identify pollution sources and are not regulatory reference measurements.
+- NSW statewide map uses an approximate mainland NSW bounding box; sensor availability is not guaranteed to be exhaustive.
+
+- PurpleAir API access uses prepaid points. The statewide request cost depends on the number of returned sensors and requested fields; check the PurpleAir Developer billing/pricing page before repeated use. The app caches responses for 10 minutes and only requests a small field set.
+- The statewide view uses an approximate mainland NSW bounding box and is not a guarantee of every sensor across all NSW territories.
