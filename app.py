@@ -12,10 +12,10 @@ from streamlit_autorefresh import st_autorefresh
 
 from windwatch import (load_licence_register, load_bom_public_forecast_text,
                        geocode_with_fallback, fetch_wind_forecast, fetch_wind_forecasts_batch,
-                       send_alert_email, fetch_purpleair_sensors, haversine_distances_km)
+                       send_alert_email, fetch_purpleair_sensors, fetch_purpleair_sensor_history, haversine_distances_km)
 
 st.set_page_config(page_title="EPA WindWatch", page_icon="🌬️", layout="wide")
-st.title("🌬️ EPA WindWatch v1.0")
+st.title("🌬️ EPA WindWatch v1.1")
 st.caption("Automated early-warning screening for forecast windy conditions at NSW EPL premises")
 ROOT = Path(__file__).parent
 DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
@@ -337,7 +337,7 @@ else:
 
 
 st.divider()
-st.subheader("PurpleAir air quality intelligence")
+st.subheader("PurpleAir air quality and particulate intelligence")
 st.caption("Public outdoor PurpleAir sensor observations across NSW, alongside EPL premises. PM2.5 readings are supplementary screening information, not regulatory monitoring or proof of source.")
 
 def purpleair_colour(value):
@@ -351,12 +351,24 @@ def purpleair_colour(value):
 if not purpleair_key:
     st.info('PurpleAir is not connected. Add `PURPLEAIR_API_KEY = "..."` to Streamlit Community Cloud → Manage app → Settings → Secrets.')
 else:
+    @st.cache_data(ttl=60 * 60, show_spinner=False)
+    def cached_purpleair_history(_api_key, sensor_id, start_ts, end_ts, average_minutes):
+        return fetch_purpleair_sensor_history(_api_key, sensor_id, start_ts, end_ts, average=average_minutes)
+
     @st.cache_data(ttl=10 * 60, show_spinner=False)
     def cached_purpleair_sensors(_api_key, max_age_seconds=604800):
         # Leading underscore prevents the secret itself being used as a cache-key component.
         return fetch_purpleair_sensors(_api_key, max_age=max_age_seconds)
 
-    ptab_map, ptab_near = st.tabs(["NSW statewide sensor map", "Sensors near an EPL premises"])
+    dust_a, dust_b, dust_c = st.columns(3)
+    with dust_a:
+        pm_threshold = st.number_input("PM2.5 screening alert threshold (µg/m³)", min_value=5.0, max_value=250.0, value=25.0, step=5.0, key="pa_pm_threshold")
+    with dust_b:
+        history_hours = st.selectbox("Historical review period", [24, 48, 72, 168], index=2, format_func=lambda x: "7 days" if x == 168 else f"{x} hours", key="pa_history_period")
+    with dust_c:
+        history_average = st.selectbox("Historical averaging", [10, 30, 60, 360, 1440], index=2, format_func=lambda x: {10:"10 minutes",30:"30 minutes",60:"1 hour",360:"6 hours",1440:"24 hours"}[x], key="pa_history_average")
+    st.caption("The PM2.5 trigger is a configurable operational screening threshold, not an EPA standard or health guideline. PM2.5 is particulate matter and does not identify dust as the source.")
+    ptab_map, ptab_near = st.tabs(["NSW statewide sensors and history", "Sensors near an EPL premises"])
     with ptab_map:
         st.caption("Outdoor sensors reporting within the last 7 days are requested. Check each sensor's last-reported time; old readings may be stale.")
         if st.button("Refresh PurpleAir sensor data", key="refresh_purpleair_statewide"):
@@ -373,6 +385,11 @@ else:
                 pa_sensors["age_hours"] = (now_utc - pa_sensors["reported_at"]).dt.total_seconds() / 3600
                 pa_sensors["PM2.5 (µg/m³)"] = pd.to_numeric(pa_sensors.get("pm2.5_atm"), errors="coerce")
                 st.metric("Outdoor sensors returned", f"{len(pa_sensors):,}")
+                live_hits = pa_sensors[pd.to_numeric(pa_sensors["pm2.5_atm"], errors="coerce") >= pm_threshold].copy()
+                st.metric("Live PM2.5 screening alerts", f"{len(live_hits):,}")
+                if not live_hits.empty:
+                    st.warning(f"{len(live_hits)} sensor(s) currently report PM2.5 at or above {pm_threshold:.1f} µg/m³. Review timestamps and nearby context.")
+                    st.dataframe(live_hits[["sensor_index", "name", "pm2.5_atm", "last_seen", "latitude", "longitude"]].rename(columns={"pm2.5_atm":"PM2.5 (µg/m³)"}).sort_values("PM2.5 (µg/m³)", ascending=False), use_container_width=True, hide_index=True)
                 st.caption("Marker colours are visual concentration bands only, not health categories or regulatory thresholds.")
                 sensor_map = folium.Map(location=[-32.4, 147.0], zoom_start=5, tiles="OpenStreetMap")
                 for _, sensor in pa_sensors.iterrows():
@@ -396,6 +413,37 @@ else:
                 show_cols = ["sensor_index", "name", "latitude", "longitude", "PM2.5 (µg/m³)", "reported_at", "age_hours"]
                 st.dataframe(pa_sensors[show_cols].sort_values("age_hours", na_position="last"), use_container_width=True, hide_index=True)
                 st.caption("Source: PurpleAir public sensor API. Sensor density and availability vary. These readings are not equivalent to regulatory reference monitoring.")
+                st.markdown("#### Historical PM2.5 review — statewide sensors")
+                hist_candidates = pa_sensors.dropna(subset=["sensor_index"]).copy()
+                hist_candidates["pm2.5_atm"] = pd.to_numeric(hist_candidates["pm2.5_atm"], errors="coerce")
+                hist_candidates = hist_candidates.sort_values("pm2.5_atm", ascending=False, na_position="last")
+                hist_labels = {int(r.sensor_index): f"{int(r.sensor_index)} — {r.get('name','PurpleAir sensor')} (live {r.get('pm2.5_atm', float('nan')):.1f} µg/m³)" if pd.notna(r.get('pm2.5_atm')) else f"{int(r.sensor_index)} — {r.get('name','PurpleAir sensor')}" for _, r in hist_candidates.iterrows()}
+                hist_ids = list(hist_labels)
+                selected_hist_ids = st.multiselect("Choose up to 10 NSW sensors for historical review", hist_ids, default=hist_ids[:min(5, len(hist_ids))], format_func=lambda x: hist_labels[x], key="pa_state_hist_ids")
+                if len(selected_hist_ids) > 10:
+                    st.warning("Historical review is limited to 10 sensors per request to manage API usage.")
+                    selected_hist_ids = selected_hist_ids[:10]
+                if st.button("Load statewide sensor history", key="pa_state_history_btn", disabled=not selected_hist_ids):
+                    end_ts = int(pd.Timestamp.now(tz="UTC").timestamp())
+                    start_ts = end_ts - int(history_hours) * 3600
+                    hist_frames = []
+                    with st.spinner("Retrieving historical PurpleAir readings…"):
+                        for sid in selected_hist_ids:
+                            h = cached_purpleair_history(purpleair_key, int(sid), start_ts, end_ts, int(history_average))
+                            if not h.empty:
+                                h["sensor_index"] = int(sid)
+                                h["sensor_name"] = hist_labels[int(sid)]
+                                hist_frames.append(h)
+                    if hist_frames:
+                        hist_all = pd.concat(hist_frames, ignore_index=True)
+                        hist_all["PM2.5 alert"] = hist_all["pm2.5_atm"] >= pm_threshold
+                        st.metric("Historical readings above trigger", f"{int(hist_all['PM2.5 alert'].sum()):,}")
+                        st.dataframe(hist_all[["sensor_index", "sensor_name", "datetime_utc", "pm2.5_atm", "PM2.5 alert"]].rename(columns={"pm2.5_atm":"PM2.5 (µg/m³)"}), use_container_width=True, hide_index=True)
+                        chart = hist_all.pivot_table(index="datetime_utc", columns="sensor_name", values="pm2.5_atm", aggfunc="mean").sort_index()
+                        st.line_chart(chart, y_label="PM2.5 (µg/m³)")
+                        st.download_button("Download statewide historical readings CSV", hist_all.to_csv(index=False).encode(), "windwatch_purpleair_statewide_history.csv", "text/csv")
+                    else:
+                        st.info("No historical readings were returned for the selected sensors and period.")
         except Exception as exc:
             st.error(f"Could not load PurpleAir data: {exc}")
 
@@ -458,6 +506,39 @@ else:
                         ).add_to(near_map)
                     st_folium(near_map, use_container_width=True, height=500, key="purpleair_nearby_map")
                     st.caption("Distances are straight-line distances from the saved EPL coordinate, which may be an address point rather than the operational boundary.")
+                    near_live_hits = nearby[pd.to_numeric(nearby["PM2.5 (µg/m³)"], errors="coerce") >= pm_threshold]
+                    if not near_live_hits.empty:
+                        st.warning(f"LIVE SCREENING ALERT: {len(near_live_hits)} nearby sensor(s) report PM2.5 at or above {pm_threshold:.1f} µg/m³.")
+                    else:
+                        st.success("No nearby sensor currently exceeds the configured PM2.5 screening trigger. This is not an all-clear for the premises.")
+                    st.markdown("#### Historical PM2.5 review near this EPL")
+                    near_ids = [int(x) for x in nearby["sensor_index"].dropna().tolist()]
+                    near_labels = {int(r.sensor_index): f"{int(r.sensor_index)} — {r.get('name','PurpleAir sensor')} ({r['distance_km']:.1f} km)" for _, r in nearby.dropna(subset=["sensor_index"]).iterrows()}
+                    selected_near_ids = st.multiselect("Choose nearby sensors for historical review (maximum 10)", near_ids, default=near_ids[:min(5, len(near_ids))], format_func=lambda x: near_labels.get(x, str(x)), key="pa_near_hist_ids")
+                    if len(selected_near_ids) > 10:
+                        st.warning("Historical review is limited to 10 sensors per request to manage API usage.")
+                        selected_near_ids = selected_near_ids[:10]
+                    if st.button("Load nearby historical readings", key="pa_near_history_btn", disabled=not selected_near_ids):
+                        end_ts = int(pd.Timestamp.now(tz="UTC").timestamp())
+                        start_ts = end_ts - int(history_hours) * 3600
+                        hist_frames = []
+                        with st.spinner("Retrieving nearby sensor history…"):
+                            for sid in selected_near_ids:
+                                h = cached_purpleair_history(purpleair_key, int(sid), start_ts, end_ts, int(history_average))
+                                if not h.empty:
+                                    h["sensor_index"] = int(sid)
+                                    h["sensor_name"] = near_labels.get(int(sid), str(sid))
+                                    hist_frames.append(h)
+                        if hist_frames:
+                            hist_all = pd.concat(hist_frames, ignore_index=True)
+                            hist_all["PM2.5 alert"] = hist_all["pm2.5_atm"] >= pm_threshold
+                            st.metric("Historical readings above trigger", f"{int(hist_all['PM2.5 alert'].sum()):,}")
+                            st.dataframe(hist_all[["sensor_index", "sensor_name", "datetime_utc", "pm2.5_atm", "PM2.5 alert"]].rename(columns={"pm2.5_atm":"PM2.5 (µg/m³)"}), use_container_width=True, hide_index=True)
+                            chart = hist_all.pivot_table(index="datetime_utc", columns="sensor_name", values="pm2.5_atm", aggfunc="mean").sort_index()
+                            st.line_chart(chart, y_label="PM2.5 (µg/m³)")
+                            st.download_button("Download nearby historical readings CSV", hist_all.to_csv(index=False).encode(), "windwatch_purpleair_nearby_history.csv", "text/csv")
+                        else:
+                            st.info("No historical readings were returned for the selected nearby sensors and period.")
             except Exception as exc:
                 st.error(f"Could not retrieve nearby PurpleAir sensors: {exc}")
 

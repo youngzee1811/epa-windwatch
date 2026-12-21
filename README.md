@@ -51,3 +51,15 @@ If the app uses Google Geocoding or SMTP, configure secrets in Streamlit Cloud's
 
 - PurpleAir API access uses prepaid points. The statewide request cost depends on the number of returned sensors and requested fields; check the PurpleAir Developer billing/pricing page before repeated use. The app caches responses for 10 minutes and only requests a small field set.
 - The statewide view uses an approximate mainland NSW bounding box and is not a guarantee of every sensor across all NSW territories.
+
+
+## v1.1 PurpleAir historical and particulate alerts
+- Adds configurable live PM2.5 screening alerts for statewide sensors and sensors near a selected EPL.
+- Adds historical PM2.5 review for 24, 48, 72 hours or 7 days, with selectable 10-minute, 30-minute, hourly, 6-hour or daily averaging.
+- Historical review can be run statewide for selected sensors or around a selected EPL for nearby sensors.
+- Limits each historical review action to 10 selected sensors to manage API points and response time. Historical results are cached for one hour; statewide live sensor results are cached for 10 minutes.
+- Displays historical time series, threshold exceedance counts, tables and CSV downloads.
+- The PM2.5 threshold is user-configurable and is an operational screening trigger only; it is not an EPA standard or health guideline.
+- PM2.5 is not synonymous with dust. Readings may reflect smoke, combustion particles, secondary aerosol, dust or other sources. Do not attribute a reading to an EPL without further investigation and corroborating evidence.
+- Live alerts refresh when the app is open and automatic refresh is enabled; Streamlit Community Cloud sleep/restart behaviour means this is not a guaranteed 24/7 monitoring service. No new PurpleAir email alert workflow is included in this release.
+- Historical API requests are per sensor and may incur additional API points. Check the PurpleAir account's current points balance and API terms before broad or frequent use.

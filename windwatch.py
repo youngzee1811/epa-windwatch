@@ -382,3 +382,49 @@ def haversine_distances_km(latitude, longitude, sensor_lats, sensor_lons):
     a = np.sin(dlat / 2) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2) ** 2
     return 6371.0 * 2.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
 
+
+
+def fetch_purpleair_sensor_history(api_key, sensor_index, start_timestamp, end_timestamp, average=60, timeout=45):
+    """Fetch one public PurpleAir sensor's historical PM2.5 observations.
+
+    PurpleAir history is requested per sensor. `average` is in minutes (10, 30,
+    60, 360 or 1440). The API response is returned as a tidy DataFrame.
+    """
+    if not api_key or not str(api_key).strip():
+        raise ValueError("PurpleAir API key is not configured in Streamlit Secrets.")
+    sensor_id = int(float(sensor_index))
+    url = f"{PURPLEAIR_SENSORS_URL}/{sensor_id}/history"
+    params = {
+        "fields": "pm2.5_atm",
+        "start_timestamp": int(start_timestamp),
+        "end_timestamp": int(end_timestamp),
+        "average": int(average),
+    }
+    headers = {"X-API-Key": str(api_key).strip(), **HEADERS}
+    response = requests.get(url, params=params, headers=headers, timeout=(10, timeout))
+    if response.status_code == 401:
+        raise RuntimeError("PurpleAir rejected the API key (HTTP 401). Check that it is a READ key.")
+    if response.status_code == 403:
+        raise RuntimeError("PurpleAir denied historical access (HTTP 403). Check key permissions and API points allowance.")
+    if response.status_code == 429:
+        raise RuntimeError("PurpleAir rate/points limit reached (HTTP 429). Try again later.")
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("error"):
+        raise RuntimeError(str(payload["error"]))
+    fields, data = payload.get("fields", []), payload.get("data", [])
+    if not fields or not data:
+        return pd.DataFrame(columns=["time_stamp", "pm2.5_atm"])
+    history = pd.DataFrame(data, columns=fields)
+    if "time_stamp" not in history.columns:
+        # Some API responses may label the time field differently.
+        time_col = next((c for c in history.columns if "time" in str(c).lower()), None)
+        if time_col and time_col != "time_stamp":
+            history.rename(columns={time_col: "time_stamp"}, inplace=True)
+    if "time_stamp" not in history.columns or "pm2.5_atm" not in history.columns:
+        raise RuntimeError(f"Unexpected PurpleAir history response fields: {fields}")
+    history["time_stamp"] = pd.to_numeric(history["time_stamp"], errors="coerce")
+    history["pm2.5_atm"] = pd.to_numeric(history["pm2.5_atm"], errors="coerce")
+    history = history.dropna(subset=["time_stamp"]).copy()
+    history["datetime_utc"] = pd.to_datetime(history["time_stamp"], unit="s", utc=True, errors="coerce")
+    return history.dropna(subset=["datetime_utc"]).sort_values("datetime_utc").reset_index(drop=True)
