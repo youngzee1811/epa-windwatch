@@ -70,3 +70,19 @@ The main navigation is organised into:
 Noise Watch includes a searchable EPL selector. When an officer uploads a noise-monitoring CSV with an `EPL` or `EPL number` column, records are filtered to the selected EPL. If the uploaded file has no EPL identifier, the app does not infer a link from proximity or premise name; it explains that the records cannot be reliably linked. No matching uploaded records means no supplied evidence, not proof that a premises is quiet.
 
 Noise data sources remain distinct: modelled transport-noise exposure and traffic counts are contextual information, not measured site noise. The app does not make compliance determinations or attribute noise to an EPL.
+
+
+## v2.1 — Noise Watch now uses public monitoring data
+
+Noise Watch has been redesigned around Airservices Australia's public aircraft-noise monitoring:
+- Western Sydney Airport WebTrak and monthly monitoring reports.
+- Sydney Airport WebTrak and monthly monitoring reports.
+- Published Western Sydney monitor area list.
+- EPL search with distance to four monitor points whose coordinates are explicitly published in the Western Sydney Airport aircraft-noise technical paper (Penrith, Twin Creeks, Blaxland and Linden).
+- Optional import of actual industrial noise logger CSVs, filtered to the selected EPL where an EPL identifier is supplied.
+
+Important limitations:
+- Airservices monitors aircraft noise, not industrial noise from EPL premises.
+- The monitor-distance calculation is limited to four monitor points with published coordinates in the cited technical paper; it is not the complete active network.
+- A nearby monitor does not prove that an EPL caused a noise event.
+- No live statewide industrial-noise feed is available through these public sources.
