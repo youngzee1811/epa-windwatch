@@ -131,3 +131,10 @@ Replaces the chat_input widget with a form and explicit Send question button, wr
 The previous v2.3.2 ZIP was found to still contain the original `st.chat_input` implementation, despite the earlier fix note. This release replaces that block with a Streamlit form and explicit Send question button. It persists the question, builds the monitoring context inside error handling, calls the Responses API, extracts returned output text, displays the answer, and surfaces exceptions visibly. The archive was checked to confirm the old chat_input block is absent and the new form block is present.
 
 The default model remains `gpt-6.3-astra`; it can be overridden with `OPENAI_MODEL` in Streamlit Secrets. Official OpenAI API documentation currently lists this model for the Responses API.
+
+
+## Version 2.3.4 — AI connection diagnostic
+
+This package uses the uploaded `app.py` as its source and adds a **Check AI connection** diagnostic in the AI Assistant tab. Use this first if a question disappears or no answer appears. It tests the configured OpenAI API key and model separately from dashboard context. The diagnostic reports the API error returned by OpenAI when the request fails.
+
+The configured model remains `gpt-6.3-astra`. OpenAI's current API quickstart documents this model with the Responses API. API access, billing, and project permissions still need to be enabled for the key's project.

@@ -18,7 +18,7 @@ from windwatch import (load_licence_register, load_bom_public_forecast_text,
                        fetch_nsw_air_sites, fetch_nsw_air_parameters, fetch_nsw_air_observations, normalise_nsw_air_observations, build_nsw_air_history_request)
 
 st.set_page_config(page_title="EPA Environmental Intelligence Hub", page_icon="🌏", layout="wide")
-st.title("🌏 EPA Environmental Intelligence Hub v2.2")
+st.title("🌏 EPA Environmental Intelligence Hub v2.3.4")
 st.caption("Environmental screening dashboard for NSW EPL premises · Wind · Air quality · Odour · Noise")
 ROOT = Path(__file__).parent
 DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
@@ -989,6 +989,25 @@ with main_ai_tab:
         st.caption("Create the API key in the OpenAI API platform. API usage is billed separately from a ChatGPT subscription. Never put the key in app.py or GitHub.")
         st.link_button("Open OpenAI API keys", "https://platform.openai.com/api-keys")
     else:
+        with st.expander("Check AI connection", expanded=False):
+            st.caption("This sends a short test request to the configured OpenAI model. It does not use the monitoring dashboard data.")
+            if st.button("Test OpenAI connection", key="monitor_ai_connection_test_v234"):
+                try:
+                    from openai import OpenAI
+                    test_client = OpenAI(api_key=openai_key, timeout=30.0, max_retries=0)
+                    test_response = test_client.responses.create(
+                        model=ai_model,
+                        input="Reply with exactly: AI connection successful.",
+                        max_output_tokens=30
+                    )
+                    test_text = (getattr(test_response, "output_text", "") or "").strip()
+                    if test_text:
+                        st.success(f"OpenAI connection successful. Model: {ai_model}. Response: {test_text}")
+                    else:
+                        st.warning(f"The API responded but returned no text. Status: {getattr(test_response, 'status', 'unknown')}")
+                except Exception as exc:
+                    st.error(f"OpenAI connection test failed ({type(exc).__name__}): {exc}")
+
         st.markdown("#### Ask a monitoring question")
         if "monitor_ai_messages" not in st.session_state:
             st.session_state["monitor_ai_messages"] = []
@@ -1075,4 +1094,3 @@ with main_ai_tab:
             st.rerun()
 
         st.caption("The assistant only sees data loaded into this Streamlit session. It does not independently refresh every source or search the entire internet. Refresh Wind, Air and Noise data first for the most useful answer.")
-
