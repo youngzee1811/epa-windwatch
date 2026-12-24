@@ -16,8 +16,8 @@ from windwatch import (load_licence_register, load_bom_public_forecast_text,
                        fetch_nsw_air_sites, fetch_nsw_air_parameters, fetch_nsw_air_observations, build_nsw_air_history_request)
 
 st.set_page_config(page_title="EPA WindWatch", page_icon="🌬️", layout="wide")
-st.title("🌬️ EPA WindWatch v1.2")
-st.caption("Automated early-warning screening for forecast windy conditions at NSW EPL premises")
+st.title("🌬️ EPA WindWatch v1.3")
+st.caption("Environmental screening dashboard for NSW EPL premises · Wind · Particulate matter · Odour and air quality")
 ROOT = Path(__file__).parent
 DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
 COORD_FILE = ROOT / "geocoded_premises.csv"
@@ -90,445 +90,354 @@ c2.metric("Premises with address", f"{premises['full_address'].ne('').sum():,}")
 c3.metric("Premises with coordinates", f"{premises['lat'].notna().sum():,}")
 c4.metric("Thresholds", f"{wind_threshold}/{gust_threshold} km/h")
 
-with st.expander("BoM public NSW regional forecast", expanded=False):
-    st.caption("Regional text forecast only; it does not drive the numerical alerts.")
-    try:
-        bom = load_bom_public_forecast_text()
-        areas = ["All forecast areas"] + sorted(bom["Forecast area"].dropna().astype(str).unique().tolist())
-        area = st.selectbox("Forecast area", areas)
-        st.dataframe(bom if area == "All forecast areas" else bom[bom["Forecast area"].eq(area)], use_container_width=True, hide_index=True)
-    except Exception as exc:
-        st.warning(f"BoM regional text forecast unavailable: {exc}")
+main_wind_tab, main_purpleair_tab, main_odour_tab = st.tabs(["🌬️ Wind", "🟣 PurpleAir", "👃 Odour & NSW Air Quality"])
 
-st.subheader("NSW licensed premises")
-q1, q2, q3 = st.columns([2, 1, 1])
-search = q1.text_input("Search EPL, premises, holder, address or activity")
-lga_options = ["All"] + sorted(x for x in premises["lga"].dropna().astype(str).unique() if x)
-lga = q2.selectbox("Local government area", lga_options)
-activity_options = ["All"] + sorted(x for x in premises["activities"].dropna().astype(str).unique() if x)
-activity = q3.selectbox("Activity", activity_options)
-view = premises.copy()
-if lga != "All": view = view[view["lga"].eq(lga)]
-if activity != "All": view = view[view["activities"].eq(activity)]
-if search:
-    mask = False
-    for col in ["epl", "premises_name", "licence_holder", "full_address", "activities"]:
-        mask = mask | view[col].fillna("").astype(str).str.contains(search, case=False, regex=False)
-    view = view[mask]
-st.write(f"Showing **{len(view):,}** premises")
-st.dataframe(view[["epl", "premises_name", "licence_holder", "full_address", "lga", "activities", "lat", "lon"]], use_container_width=True, hide_index=True)
-
-st.subheader("Locate and verify a premises")
-if not view.empty:
-    choices = view.head(1500).copy()
-    choices["display"] = choices.apply(lambda r: f"EPL {r['epl']} — {r['premises_name']} — {r['full_address']}", axis=1)
-    selected_display = st.selectbox("Choose a premises", choices["display"].tolist())
-    selected = choices.loc[choices["display"].eq(selected_display)].iloc[0]
-    encoded = urllib.parse.quote(str(selected["full_address"]))
-    gmaps_url = f"https://www.google.com/maps/search/?api=1&query={encoded}"
-    six_url = f"https://maps.six.nsw.gov.au/clip/"
-    st.markdown(f"[Open this address in Google Maps]({gmaps_url}) · [Open SIX Maps]({six_url})")
-    if st.button("Find this premises using available address services"):
-        with st.spinner("Trying NSW address matching, then Google fallback if configured…"):
-            try:
-                result = geocode_with_fallback(selected["full_address"], selected["premises_name"], selected["street_address"], selected["suburb"], selected["postcode"], google_key)
-                current = pd.read_csv(COORD_FILE, dtype={"epl": str}) if COORD_FILE.exists() else pd.DataFrame(columns=["epl", "lat", "lon"])
-                current = current[current["epl"].astype(str) != str(selected["epl"])]
-                current = pd.concat([current, pd.DataFrame([{"epl": str(selected["epl"]), **result}])], ignore_index=True)
-                current.to_csv(COORD_FILE, index=False)
-                st.success(f"Matched via {result.get('geocode_source', 'address service')}: {result['lat']:.5f}, {result['lon']:.5f}")
-                st.warning(result["confidence"])
-                st.caption(f"Matched address: {result['matched_address']}")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Could not automatically match this address: {exc}")
-                st.info("Use Google Maps or SIX Maps above to identify the site, then add the verified coordinates in the manual coordinate fields below.")
-    if pd.notna(selected.get("lat")) and pd.notna(selected.get("lon")):
-        st.success(f"Saved location: {float(selected['lat']):.5f}, {float(selected['lon']):.5f}")
-        if str(selected.get("geocode_source", "")) == "Google Geocoding API":
-            st.caption("Google-derived coordinates are cached for up to 30 days under Google Maps Platform terms. Open the Google Maps link above to review this result.")
-        else:
-            m = folium.Map(location=[float(selected["lat"]), float(selected["lon"])], zoom_start=14)
-            folium.Marker([float(selected["lat"]), float(selected["lon"])], tooltip=f"EPL {selected['epl']}", popup=str(selected["full_address"])).add_to(m)
-            st_folium(m, use_container_width=True, height=350)
-    with st.expander("Enter coordinates verified on a map"):
-        lat_default = str(selected["lat"]) if pd.notna(selected.get("lat")) else ""
-        lon_default = str(selected["lon"]) if pd.notna(selected.get("lon")) else ""
-        lat_text = st.text_input("Latitude", value=lat_default, placeholder="e.g. -33.868800")
-        lon_text = st.text_input("Longitude", value=lon_default, placeholder="e.g. 151.209300")
-        if st.button("Save manually verified coordinates"):
-            try:
-                lat_in, lon_in = float(lat_text), float(lon_text)
-                if not (-45 <= lat_in <= -28 and 140 <= lon_in <= 160):
-                    raise ValueError("Coordinates must fall within the NSW/Australia bounding range.")
-                current = pd.read_csv(COORD_FILE, dtype={"epl": str}) if COORD_FILE.exists() else pd.DataFrame(columns=["epl", "lat", "lon"])
-                current = current[current["epl"].astype(str) != str(selected["epl"])]
-                manual = {"epl": str(selected["epl"]), "lat": lat_in, "lon": lon_in, "matched_address": selected["full_address"], "geocode_confidence": "Officer manually verified", "match_type": "Manual map pin", "geocode_source": "Manual map verification"}
-                pd.concat([current, pd.DataFrame([manual])], ignore_index=True).to_csv(COORD_FILE, index=False)
-                st.success("Coordinates saved.")
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Please enter valid NSW coordinates: {exc}")
-
-st.subheader("Bulk address matching")
-not_located = premises[premises["lat"].isna() | premises["lon"].isna()].copy()
-st.write(f"**{len(not_located):,}** premises still need coordinates.")
-if not not_located.empty:
-    batch_size = st.number_input("Addresses to process in this run", 10, 500, 100, 10)
-    st.caption("Tries NSW SIX first, then Google Geocoding if an API key is configured. Review low-confidence results before relying on them.")
-    if st.button("Geocode next batch"):
-        current = pd.read_csv(COORD_FILE, dtype={"epl": str}) if COORD_FILE.exists() else pd.DataFrame(columns=["epl", "lat", "lon"])
-        done = set(current.get("epl", pd.Series(dtype=str)).astype(str))
-        batch = not_located[~not_located["epl"].astype(str).isin(done)].head(int(batch_size))
-        successes, failures = [], []
-        progress, status = st.progress(0), st.empty()
-        for i, (_, site) in enumerate(batch.iterrows(), 1):
-            status.write(f"Matching EPL {site['epl']} ({i}/{len(batch)})")
-            try:
-                res = geocode_with_fallback(site["full_address"], site["premises_name"], site["street_address"], site["suburb"], site["postcode"], google_key)
-                successes.append({"epl": str(site["epl"]), **res})
-            except Exception as exc:
-                failures.append({"EPL": str(site["epl"]), "Premises": site["premises_name"], "Address": site["full_address"], "Reason": str(exc)})
-            progress.progress(i / max(1, len(batch)))
-            time.sleep(0.15)
-        if successes:
-            current = pd.concat([current[~current["epl"].astype(str).isin({x["epl"] for x in successes})], pd.DataFrame(successes)], ignore_index=True)
-            current.to_csv(COORD_FILE, index=False)
-        status.empty(); progress.empty()
-        st.success(f"Saved {len(successes)} matches; {len(failures)} failed.")
-        if failures: st.dataframe(pd.DataFrame(failures), use_container_width=True, hide_index=True)
-        st.info("Reload the page to update the remaining count.")
-
-# Forecast routine: deduplicate exact coordinate pairs, limit concurrency, retry transient failures.
-@st.cache_data(ttl=20 * 60, show_spinner=False)
-def cached_forecast_batch(locations, wind_threshold, gust_threshold):
-    """Cache successful 50-location batch responses for 20 minutes."""
-    return fetch_wind_forecasts_batch(locations, wind_threshold, gust_threshold, retries=3)
-
-def run_forecast_checks(located_df, wind_threshold, gust_threshold, progress_bar=None, status_box=None):
-    """Fetch forecasts in batches, then associate each location's result with its EPLs."""
-    work = located_df.copy()
-    work["_lat_key"] = pd.to_numeric(work["lat"], errors="coerce").round(5)
-    work["_lon_key"] = pd.to_numeric(work["lon"], errors="coerce").round(5)
-    groups = list(work.groupby(["_lat_key", "_lon_key"], dropna=True))
-    locations = [tuple(map(float, key)) for key, _ in groups]
-    batches = [locations[i:i + 50] for i in range(0, len(locations), 50)]
-    forecast_by_key, errors = {}, []
-
-    def check(batch):
+with main_wind_tab:
+    with st.expander("BoM public NSW regional forecast", expanded=False):
+        st.caption("Regional text forecast only; it does not drive the numerical alerts.")
         try:
-            return cached_forecast_batch(tuple(batch), int(wind_threshold), int(gust_threshold)), None
+            bom = load_bom_public_forecast_text()
+            areas = ["All forecast areas"] + sorted(bom["Forecast area"].dropna().astype(str).unique().tolist())
+            area = st.selectbox("Forecast area", areas)
+            st.dataframe(bom if area == "All forecast areas" else bom[bom["Forecast area"].eq(area)], use_container_width=True, hide_index=True)
         except Exception as exc:
-            return None, (batch, str(exc))
+            st.warning(f"BoM regional text forecast unavailable: {exc}")
 
-    completed = 0
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(check, batch) for batch in batches]
-        for future in as_completed(futures):
-            result, error = future.result()
-            completed += 1
-            if result is not None:
-                forecast_by_key.update(result)
-            if error:
-                failed_batch, message = error
-                related = work[work.apply(lambda r: (r["_lat_key"], r["_lon_key"]) in set(failed_batch), axis=1)]
-                epls = ", ".join(related["epl"].astype(str).tolist())
-                errors.append(f"EPL(s) {epls}: {message}")
-            if progress_bar is not None: progress_bar.progress(completed / max(1, len(batches)))
-            if status_box is not None:
-                status_box.write(f"Forecast batches {completed:,}/{len(batches):,} · {len(errors):,} batch(es) failed after retries")
+    st.subheader("NSW licensed premises")
+    q1, q2, q3 = st.columns([2, 1, 1])
+    search = q1.text_input("Search EPL, premises, holder, address or activity")
+    lga_options = ["All"] + sorted(x for x in premises["lga"].dropna().astype(str).unique() if x)
+    lga = q2.selectbox("Local government area", lga_options)
+    activity_options = ["All"] + sorted(x for x in premises["activities"].dropna().astype(str).unique() if x)
+    activity = q3.selectbox("Activity", activity_options)
+    view = premises.copy()
+    if lga != "All": view = view[view["lga"].eq(lga)]
+    if activity != "All": view = view[view["activities"].eq(activity)]
+    if search:
+        mask = False
+        for col in ["epl", "premises_name", "licence_holder", "full_address", "activities"]:
+            mask = mask | view[col].fillna("").astype(str).str.contains(search, case=False, regex=False)
+        view = view[mask]
+    st.write(f"Showing **{len(view):,}** premises")
+    st.dataframe(view[["epl", "premises_name", "licence_holder", "full_address", "lga", "activities", "lat", "lon"]], use_container_width=True, hide_index=True)
 
-    all_alerts = []
-    for _, site in work.iterrows():
-        key = (float(site["_lat_key"]), float(site["_lon_key"]))
-        result = forecast_by_key.get(key)
-        if result is not None and not result.empty:
-            rows = result.copy()
-            rows.insert(0, "EPL", str(site["epl"]))
-            rows.insert(1, "Premises", str(site["premises_name"]))
-            rows.insert(2, "Suburb", str(site["suburb"]))
-            rows.insert(3, "LGA", str(site["lga"]))
-            all_alerts.append(rows)
-    alerts = pd.concat(all_alerts, ignore_index=True) if all_alerts else pd.DataFrame()
-    successful = len(forecast_by_key)
-    stats = {"premises": len(work), "unique_locations": len(locations), "successful_locations": successful,
-             "failed_locations": len(locations) - successful, "request_batches": len(batches)}
-    return alerts, errors, stats
-
-st.subheader("Upcoming wind alerts — next 72 hours")
-st.caption(f"Alert if sustained wind ≥ {wind_threshold} km/h OR gusts ≥ {gust_threshold} km/h. Only geocoded premises are checked. Forecast checks run concurrently with a progress counter.")
-located = premises[premises["lat"].notna() & premises["lon"].notna()].copy()
-if located.empty:
-    st.info("No premises have coordinates yet.")
-else:
-    st.write(f"**{len(located):,}** premises are eligible for forecast checks.")
-    st.caption("The supplied coordinate file has been imported. Existing EPL-linked coordinates and their match metadata are retained.")
-    manual_check = st.button("Check wind forecasts now", type="primary")
-    should_check = manual_check or (auto_monitor and st.session_state.get("_last_auto_tick") != auto_tick)
-    if should_check:
-        progress_bar = st.progress(0.0)
-        status_box = st.empty()
-        alerts, errors, stats = run_forecast_checks(located, wind_threshold, gust_threshold, progress_bar, status_box)
-        st.session_state["wind_check_stats"] = stats
-        progress_bar.progress(1.0)
-        status_box.success(f"Forecast check finished: {stats['successful_locations']:,}/{stats['unique_locations']:,} unique forecast locations succeeded; results applied to {stats['premises']:,} premises.")
-        st.session_state["wind_alerts"] = alerts
-        st.session_state["wind_alert_errors"] = errors
-        st.session_state["wind_checked_at"] = datetime.now().astimezone().strftime("%d %b %Y %H:%M %Z")
-        st.session_state["_last_auto_tick"] = auto_tick
-        if email_enabled and not alerts.empty:
-            log = pd.read_csv(ALERT_LOG) if ALERT_LOG.exists() else pd.DataFrame(columns=["alert_key"])
-            sent = set(log.get("alert_key", pd.Series(dtype=str)).astype(str))
-            new_rows = []
-            for _, row in alerts.iterrows():
-                key = "|".join(str(row.get(c, "")) for c in ["EPL", "Forecast time (Sydney)", "Alert triggered by"])
-                if key not in sent:
-                    new_rows.append((key, row.to_dict()))
-            if new_rows:
+    st.subheader("Locate and verify a premises")
+    if not view.empty:
+        choices = view.head(1500).copy()
+        choices["display"] = choices.apply(lambda r: f"EPL {r['epl']} — {r['premises_name']} — {r['full_address']}", axis=1)
+        selected_display = st.selectbox("Choose a premises", choices["display"].tolist())
+        selected = choices.loc[choices["display"].eq(selected_display)].iloc[0]
+        encoded = urllib.parse.quote(str(selected["full_address"]))
+        gmaps_url = f"https://www.google.com/maps/search/?api=1&query={encoded}"
+        six_url = f"https://maps.six.nsw.gov.au/clip/"
+        st.markdown(f"[Open this address in Google Maps]({gmaps_url}) · [Open SIX Maps]({six_url})")
+        if st.button("Find this premises using available address services"):
+            with st.spinner("Trying NSW address matching, then Google fallback if configured…"):
                 try:
-                    send_alert_email(pd.DataFrame([r for _, r in new_rows]), smtp_cfg)
-                    updated = pd.concat([log, pd.DataFrame([{"alert_key": k} for k, _ in new_rows])], ignore_index=True).drop_duplicates("alert_key")
-                    updated.to_csv(ALERT_LOG, index=False)
-                    st.session_state["email_status"] = f"Emailed {len(new_rows)} new alert rows."
+                    result = geocode_with_fallback(selected["full_address"], selected["premises_name"], selected["street_address"], selected["suburb"], selected["postcode"], google_key)
+                    current = pd.read_csv(COORD_FILE, dtype={"epl": str}) if COORD_FILE.exists() else pd.DataFrame(columns=["epl", "lat", "lon"])
+                    current = current[current["epl"].astype(str) != str(selected["epl"])]
+                    current = pd.concat([current, pd.DataFrame([{"epl": str(selected["epl"]), **result}])], ignore_index=True)
+                    current.to_csv(COORD_FILE, index=False)
+                    st.success(f"Matched via {result.get('geocode_source', 'address service')}: {result['lat']:.5f}, {result['lon']:.5f}")
+                    st.warning(result["confidence"])
+                    st.caption(f"Matched address: {result['matched_address']}")
+                    st.rerun()
                 except Exception as exc:
-                    st.session_state["email_status"] = f"Email sending failed: {exc}"
-    if "wind_checked_at" in st.session_state:
-        st.caption(f"Last forecast check: {st.session_state['wind_checked_at']}")
-        if st.session_state.get("email_status"): st.caption(st.session_state["email_status"])
-        alerts = st.session_state.get("wind_alerts", pd.DataFrame())
-        stats = st.session_state.get("wind_check_stats", {})
-        errors = st.session_state.get("wind_alert_errors", [])
-        if errors:
-            st.warning(f"Incomplete forecast coverage: {len(errors):,} coordinate group(s) failed even after retries. Failed locations are UNKNOWN, not clear/no-alert locations.")
-        if alerts.empty and not errors:
-            st.success("No threshold exceedances found in the last completed check.")
-        elif alerts.empty and errors:
-            st.info("No alerts were returned for successful locations. Failed locations remain unchecked; this is not an all-clear.")
-        else:
-            st.warning(f"{len(alerts):,} forecast time slots meet at least one threshold across all checked premises.")
-            # Replace numeric bearings with a 16-point compass direction.
-            if "Wind direction (°)" in alerts.columns:
-                def compass_direction(value):
-                    if pd.isna(value):
-                        return "Unknown"
-                    labels = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
-                              "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
-                    return labels[int((float(value) % 360 + 11.25) // 22.5) % 16]
-                alerts = alerts.copy()
-                alerts["Wind direction"] = alerts["Wind direction (°)"].apply(compass_direction)
-                alerts.drop(columns=["Wind direction (°)"], inplace=True)
-                st.session_state["wind_alerts"] = alerts
-            st.markdown("**Filter alerts by area**")
-            f1, f2 = st.columns(2)
-            suburb_values = sorted(alerts.get("Suburb", pd.Series(dtype=str)).dropna().astype(str).unique().tolist())
-            lga_values = sorted(alerts.get("LGA", pd.Series(dtype=str)).dropna().astype(str).unique().tolist())
-            chosen_suburbs = f1.multiselect("Suburb", suburb_values, placeholder="All suburbs")
-            chosen_lgas = f2.multiselect("Local government area (LGA)", lga_values, placeholder="All LGAs")
-            filtered_alerts = alerts.copy()
-            if chosen_suburbs:
-                filtered_alerts = filtered_alerts[filtered_alerts["Suburb"].astype(str).isin(chosen_suburbs)]
-            if chosen_lgas:
-                filtered_alerts = filtered_alerts[filtered_alerts["LGA"].astype(str).isin(chosen_lgas)]
-            st.write(f"Showing **{len(filtered_alerts):,}** of **{len(alerts):,}** alert time slots.")
-            display_cols = [c for c in ["EPL", "Premises", "Suburb", "LGA", "Forecast time (Sydney)", "Wind speed (km/h)", "Wind gust (km/h)", "Wind direction", "Alert triggered by"] if c in filtered_alerts.columns]
-            st.dataframe(filtered_alerts[display_cols], use_container_width=True, hide_index=True)
-            st.download_button("Download filtered alerts CSV", filtered_alerts.to_csv(index=False).encode(), "epawindwatch_alerts.csv", "text/csv")
-        if errors:
-            with st.expander(f"{len(errors)} forecast lookup errors after retries"): st.write("\n".join(errors))
-
-
-st.divider()
-st.subheader("PurpleAir air quality and particulate intelligence")
-st.caption("Public outdoor PurpleAir sensor observations across NSW, alongside EPL premises. PM2.5 readings are supplementary screening information, not regulatory monitoring or proof of source.")
-
-def purpleair_colour(value):
-    # Visual display bands only; these are not health categories or regulatory thresholds.
-    if pd.isna(value): return "#808080"
-    if value < 5: return "#2b83ba"
-    if value < 15: return "#abdda4"
-    if value < 25: return "#fdae61"
-    return "#d7191c"
-
-if not purpleair_key:
-    st.info('PurpleAir is not connected. Add `PURPLEAIR_API_KEY = "..."` to Streamlit Community Cloud → Manage app → Settings → Secrets.')
-else:
-    @st.cache_data(ttl=60 * 60, show_spinner=False)
-    def cached_purpleair_history(_api_key, sensor_id, start_ts, end_ts, average_minutes):
-        return fetch_purpleair_sensor_history(_api_key, sensor_id, start_ts, end_ts, average=average_minutes)
-
-    @st.cache_data(ttl=10 * 60, show_spinner=False)
-    def cached_purpleair_sensors(_api_key, max_age_seconds=604800):
-        # Leading underscore prevents the secret itself being used as a cache-key component.
-        return fetch_purpleair_sensors(_api_key, max_age=max_age_seconds)
-
-    dust_a, dust_b, dust_c = st.columns(3)
-    with dust_a:
-        pm_threshold = st.number_input("PM2.5 screening alert threshold (µg/m³)", min_value=5.0, max_value=250.0, value=25.0, step=5.0, key="pa_pm_threshold")
-    with dust_b:
-        history_hours = st.selectbox("Historical review period", [24, 48, 72, 168], index=2, format_func=lambda x: "7 days" if x == 168 else f"{x} hours", key="pa_history_period")
-    with dust_c:
-        history_average = st.selectbox("Historical averaging", [10, 30, 60, 360, 1440], index=2, format_func=lambda x: {10:"10 minutes",30:"30 minutes",60:"1 hour",360:"6 hours",1440:"24 hours"}[x], key="pa_history_average")
-    st.caption("The PM2.5 trigger is a configurable operational screening threshold, not an EPA standard or health guideline. PM2.5 is particulate matter and does not identify dust as the source.")
-    ptab_map, ptab_near = st.tabs(["NSW statewide sensors and history", "Sensors near an EPL premises"])
-    with ptab_map:
-        st.caption("Outdoor sensors reporting within the last 7 days are requested. Check each sensor's last-reported time; old readings may be stale.")
-        if st.button("Refresh PurpleAir sensor data", key="refresh_purpleair_statewide"):
-            cached_purpleair_sensors.clear()
-        try:
-            with st.spinner("Loading public outdoor PurpleAir sensors across NSW…"):
-                pa_sensors = cached_purpleair_sensors(purpleair_key)
-            if pa_sensors.empty:
-                st.warning("PurpleAir returned no outdoor sensors in the NSW map area.")
+                    st.error(f"Could not automatically match this address: {exc}")
+                    st.info("Use Google Maps or SIX Maps above to identify the site, then add the verified coordinates in the manual coordinate fields below.")
+        if pd.notna(selected.get("lat")) and pd.notna(selected.get("lon")):
+            st.success(f"Saved location: {float(selected['lat']):.5f}, {float(selected['lon']):.5f}")
+            if str(selected.get("geocode_source", "")) == "Google Geocoding API":
+                st.caption("Google-derived coordinates are cached for up to 30 days under Google Maps Platform terms. Open the Google Maps link above to review this result.")
             else:
-                now_utc = pd.Timestamp.now(tz="UTC")
-                pa_sensors = pa_sensors.copy()
-                pa_sensors["reported_at"] = pd.to_datetime(pa_sensors.get("last_seen"), unit="s", utc=True, errors="coerce")
-                pa_sensors["age_hours"] = (now_utc - pa_sensors["reported_at"]).dt.total_seconds() / 3600
-                pa_sensors["PM2.5 (µg/m³)"] = pd.to_numeric(pa_sensors.get("pm2.5_atm"), errors="coerce")
-                st.metric("Outdoor sensors returned", f"{len(pa_sensors):,}")
-                live_hits = pa_sensors[pd.to_numeric(pa_sensors["pm2.5_atm"], errors="coerce") >= pm_threshold].copy()
-                st.metric("Live PM2.5 screening alerts", f"{len(live_hits):,}")
-                if not live_hits.empty:
-                    st.warning(f"{len(live_hits)} sensor(s) currently report PM2.5 at or above {pm_threshold:.1f} µg/m³. Review timestamps and nearby context.")
-                    st.dataframe(live_hits[["sensor_index", "name", "pm2.5_atm", "last_seen", "latitude", "longitude"]].rename(columns={"pm2.5_atm":"PM2.5 (µg/m³)"}).sort_values("PM2.5 (µg/m³)", ascending=False), use_container_width=True, hide_index=True)
-                st.caption("Marker colours are visual concentration bands only, not health categories or regulatory thresholds.")
-                sensor_map = folium.Map(location=[-32.4, 147.0], zoom_start=5, tiles="OpenStreetMap")
-                for _, sensor in pa_sensors.iterrows():
-                    pm = sensor.get("PM2.5 (µg/m³)")
-                    seen = sensor.get("reported_at")
-                    seen_text = seen.strftime("%d %b %Y %H:%M UTC") if pd.notna(seen) else "Unknown"
-                    age_text = f"{float(sensor['age_hours']):.1f} hours ago" if pd.notna(sensor.get("age_hours")) else "Unknown"
-                    pm_text = f"{float(pm):.1f} µg/m³" if pd.notna(pm) else "Not available"
-                    popup = folium.Popup(
-                        f"<b>{sensor.get('name', 'PurpleAir sensor')}</b><br>"
-                        f"Sensor ID: {sensor.get('sensor_index', 'Unknown')}<br>"
-                        f"PM2.5: {pm_text}<br>Last reported: {seen_text}<br>Age: {age_text}",
-                        max_width=300
-                    )
-                    folium.CircleMarker(
-                        [float(sensor["latitude"]), float(sensor["longitude"])],
-                        radius=5, color=purpleair_colour(pm), fill=True, fill_opacity=0.8,
-                        weight=1, popup=popup
-                    ).add_to(sensor_map)
-                st_folium(sensor_map, use_container_width=True, height=560, key="purpleair_nsw_map")
-                show_cols = ["sensor_index", "name", "latitude", "longitude", "PM2.5 (µg/m³)", "reported_at", "age_hours"]
-                st.dataframe(pa_sensors[show_cols].sort_values("age_hours", na_position="last"), use_container_width=True, hide_index=True)
-                st.caption("Source: PurpleAir public sensor API. Sensor density and availability vary. These readings are not equivalent to regulatory reference monitoring.")
-                st.markdown("#### Historical PM2.5 review — statewide sensors")
-                hist_candidates = pa_sensors.dropna(subset=["sensor_index"]).copy()
-                hist_candidates["pm2.5_atm"] = pd.to_numeric(hist_candidates["pm2.5_atm"], errors="coerce")
-                hist_candidates = hist_candidates.sort_values("pm2.5_atm", ascending=False, na_position="last")
-                hist_labels = {int(r.sensor_index): f"{int(r.sensor_index)} — {r.get('name','PurpleAir sensor')} (live {r.get('pm2.5_atm', float('nan')):.1f} µg/m³)" if pd.notna(r.get('pm2.5_atm')) else f"{int(r.sensor_index)} — {r.get('name','PurpleAir sensor')}" for _, r in hist_candidates.iterrows()}
-                hist_ids = list(hist_labels)
-                selected_hist_ids = st.multiselect("Choose up to 10 NSW sensors for historical review", hist_ids, default=hist_ids[:min(5, len(hist_ids))], format_func=lambda x: hist_labels[x], key="pa_state_hist_ids")
-                if len(selected_hist_ids) > 10:
-                    st.warning("Historical review is limited to 10 sensors per request to manage API usage.")
-                    selected_hist_ids = selected_hist_ids[:10]
-                if st.button("Load statewide sensor history", key="pa_state_history_btn", disabled=not selected_hist_ids):
-                    end_ts = int(pd.Timestamp.now(tz="UTC").timestamp())
-                    start_ts = end_ts - int(history_hours) * 3600
-                    hist_frames = []
-                    with st.spinner("Retrieving historical PurpleAir readings…"):
-                        for sid in selected_hist_ids:
-                            h = cached_purpleair_history(purpleair_key, int(sid), start_ts, end_ts, int(history_average))
-                            if not h.empty:
-                                h["sensor_index"] = int(sid)
-                                h["sensor_name"] = hist_labels[int(sid)]
-                                hist_frames.append(h)
-                    if hist_frames:
-                        hist_all = pd.concat(hist_frames, ignore_index=True)
-                        hist_all["PM2.5 alert"] = hist_all["pm2.5_atm"] >= pm_threshold
-                        st.metric("Historical readings above trigger", f"{int(hist_all['PM2.5 alert'].sum()):,}")
-                        st.dataframe(hist_all[["sensor_index", "sensor_name", "datetime_utc", "pm2.5_atm", "PM2.5 alert"]].rename(columns={"pm2.5_atm":"PM2.5 (µg/m³)"}), use_container_width=True, hide_index=True)
-                        chart = hist_all.pivot_table(index="datetime_utc", columns="sensor_name", values="pm2.5_atm", aggfunc="mean").sort_index()
-                        st.line_chart(chart, y_label="PM2.5 (µg/m³)")
-                        st.download_button("Download statewide historical readings CSV", hist_all.to_csv(index=False).encode(), "windwatch_purpleair_statewide_history.csv", "text/csv")
-                    else:
-                        st.info("No historical readings were returned for the selected sensors and period.")
-        except Exception as exc:
-            st.error(f"Could not load PurpleAir data: {exc}")
+                m = folium.Map(location=[float(selected["lat"]), float(selected["lon"])], zoom_start=14)
+                folium.Marker([float(selected["lat"]), float(selected["lon"])], tooltip=f"EPL {selected['epl']}", popup=str(selected["full_address"])).add_to(m)
+                st_folium(m, use_container_width=True, height=350)
+        with st.expander("Enter coordinates verified on a map"):
+            lat_default = str(selected["lat"]) if pd.notna(selected.get("lat")) else ""
+            lon_default = str(selected["lon"]) if pd.notna(selected.get("lon")) else ""
+            lat_text = st.text_input("Latitude", value=lat_default, placeholder="e.g. -33.868800")
+            lon_text = st.text_input("Longitude", value=lon_default, placeholder="e.g. 151.209300")
+            if st.button("Save manually verified coordinates"):
+                try:
+                    lat_in, lon_in = float(lat_text), float(lon_text)
+                    if not (-45 <= lat_in <= -28 and 140 <= lon_in <= 160):
+                        raise ValueError("Coordinates must fall within the NSW/Australia bounding range.")
+                    current = pd.read_csv(COORD_FILE, dtype={"epl": str}) if COORD_FILE.exists() else pd.DataFrame(columns=["epl", "lat", "lon"])
+                    current = current[current["epl"].astype(str) != str(selected["epl"])]
+                    manual = {"epl": str(selected["epl"]), "lat": lat_in, "lon": lon_in, "matched_address": selected["full_address"], "geocode_confidence": "Officer manually verified", "match_type": "Manual map pin", "geocode_source": "Manual map verification"}
+                    pd.concat([current, pd.DataFrame([manual])], ignore_index=True).to_csv(COORD_FILE, index=False)
+                    st.success("Coordinates saved.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Please enter valid NSW coordinates: {exc}")
 
-    with ptab_near:
-        located_for_pa = premises[premises["lat"].notna() & premises["lon"].notna()].copy()
-        if located_for_pa.empty:
-            st.info("No EPL premises currently have saved coordinates.")
-        else:
-            pa_choices = located_for_pa.copy()
-            pa_choices["display"] = pa_choices.apply(
-                lambda r: f"EPL {r['epl']} — {r['premises_name']} — {r['full_address']}", axis=1
-            )
-            pa_selected_display = st.selectbox("Select an EPL premises", pa_choices["display"].tolist(), key="purpleair_epl_select")
-            pa_selected = pa_choices.loc[pa_choices["display"].eq(pa_selected_display)].iloc[0]
-            pa_radius = st.radio("Search radius", [5, 10], horizontal=True, format_func=lambda x: f"{x} km", key="purpleair_radius")
+    st.subheader("Bulk address matching")
+    not_located = premises[premises["lat"].isna() | premises["lon"].isna()].copy()
+    st.write(f"**{len(not_located):,}** premises still need coordinates.")
+    if not not_located.empty:
+        batch_size = st.number_input("Addresses to process in this run", 10, 500, 100, 10)
+        st.caption("Tries NSW SIX first, then Google Geocoding if an API key is configured. Review low-confidence results before relying on them.")
+        if st.button("Geocode next batch"):
+            current = pd.read_csv(COORD_FILE, dtype={"epl": str}) if COORD_FILE.exists() else pd.DataFrame(columns=["epl", "lat", "lon"])
+            done = set(current.get("epl", pd.Series(dtype=str)).astype(str))
+            batch = not_located[~not_located["epl"].astype(str).isin(done)].head(int(batch_size))
+            successes, failures = [], []
+            progress, status = st.progress(0), st.empty()
+            for i, (_, site) in enumerate(batch.iterrows(), 1):
+                status.write(f"Matching EPL {site['epl']} ({i}/{len(batch)})")
+                try:
+                    res = geocode_with_fallback(site["full_address"], site["premises_name"], site["street_address"], site["suburb"], site["postcode"], google_key)
+                    successes.append({"epl": str(site["epl"]), **res})
+                except Exception as exc:
+                    failures.append({"EPL": str(site["epl"]), "Premises": site["premises_name"], "Address": site["full_address"], "Reason": str(exc)})
+                progress.progress(i / max(1, len(batch)))
+                time.sleep(0.15)
+            if successes:
+                current = pd.concat([current[~current["epl"].astype(str).isin({x["epl"] for x in successes})], pd.DataFrame(successes)], ignore_index=True)
+                current.to_csv(COORD_FILE, index=False)
+            status.empty(); progress.empty()
+            st.success(f"Saved {len(successes)} matches; {len(failures)} failed.")
+            if failures: st.dataframe(pd.DataFrame(failures), use_container_width=True, hide_index=True)
+            st.info("Reload the page to update the remaining count.")
+
+    # Forecast routine: deduplicate exact coordinate pairs, limit concurrency, retry transient failures.
+    @st.cache_data(ttl=20 * 60, show_spinner=False)
+    def cached_forecast_batch(locations, wind_threshold, gust_threshold):
+        """Cache successful 50-location batch responses for 20 minutes."""
+        return fetch_wind_forecasts_batch(locations, wind_threshold, gust_threshold, retries=3)
+
+    def run_forecast_checks(located_df, wind_threshold, gust_threshold, progress_bar=None, status_box=None):
+        """Fetch forecasts in batches, then associate each location's result with its EPLs."""
+        work = located_df.copy()
+        work["_lat_key"] = pd.to_numeric(work["lat"], errors="coerce").round(5)
+        work["_lon_key"] = pd.to_numeric(work["lon"], errors="coerce").round(5)
+        groups = list(work.groupby(["_lat_key", "_lon_key"], dropna=True))
+        locations = [tuple(map(float, key)) for key, _ in groups]
+        batches = [locations[i:i + 50] for i in range(0, len(locations), 50)]
+        forecast_by_key, errors = {}, []
+
+        def check(batch):
             try:
-                with st.spinner("Finding nearby PurpleAir sensors…"):
-                    nearby_source = cached_purpleair_sensors(purpleair_key)
-                if nearby_source.empty:
-                    st.info("No PurpleAir outdoor sensors were returned for NSW.")
+                return cached_forecast_batch(tuple(batch), int(wind_threshold), int(gust_threshold)), None
+            except Exception as exc:
+                return None, (batch, str(exc))
+
+        completed = 0
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(check, batch) for batch in batches]
+            for future in as_completed(futures):
+                result, error = future.result()
+                completed += 1
+                if result is not None:
+                    forecast_by_key.update(result)
+                if error:
+                    failed_batch, message = error
+                    related = work[work.apply(lambda r: (r["_lat_key"], r["_lon_key"]) in set(failed_batch), axis=1)]
+                    epls = ", ".join(related["epl"].astype(str).tolist())
+                    errors.append(f"EPL(s) {epls}: {message}")
+                if progress_bar is not None: progress_bar.progress(completed / max(1, len(batches)))
+                if status_box is not None:
+                    status_box.write(f"Forecast batches {completed:,}/{len(batches):,} · {len(errors):,} batch(es) failed after retries")
+
+        all_alerts = []
+        for _, site in work.iterrows():
+            key = (float(site["_lat_key"]), float(site["_lon_key"]))
+            result = forecast_by_key.get(key)
+            if result is not None and not result.empty:
+                rows = result.copy()
+                rows.insert(0, "EPL", str(site["epl"]))
+                rows.insert(1, "Premises", str(site["premises_name"]))
+                rows.insert(2, "Suburb", str(site["suburb"]))
+                rows.insert(3, "LGA", str(site["lga"]))
+                all_alerts.append(rows)
+        alerts = pd.concat(all_alerts, ignore_index=True) if all_alerts else pd.DataFrame()
+        successful = len(forecast_by_key)
+        stats = {"premises": len(work), "unique_locations": len(locations), "successful_locations": successful,
+                 "failed_locations": len(locations) - successful, "request_batches": len(batches)}
+        return alerts, errors, stats
+
+    st.subheader("Upcoming wind alerts — next 72 hours")
+    st.caption(f"Alert if sustained wind ≥ {wind_threshold} km/h OR gusts ≥ {gust_threshold} km/h. Only geocoded premises are checked. Forecast checks run concurrently with a progress counter.")
+    located = premises[premises["lat"].notna() & premises["lon"].notna()].copy()
+    if located.empty:
+        st.info("No premises have coordinates yet.")
+    else:
+        st.write(f"**{len(located):,}** premises are eligible for forecast checks.")
+        st.caption("The supplied coordinate file has been imported. Existing EPL-linked coordinates and their match metadata are retained.")
+        manual_check = st.button("Check wind forecasts now", type="primary")
+        should_check = manual_check or (auto_monitor and st.session_state.get("_last_auto_tick") != auto_tick)
+        if should_check:
+            progress_bar = st.progress(0.0)
+            status_box = st.empty()
+            alerts, errors, stats = run_forecast_checks(located, wind_threshold, gust_threshold, progress_bar, status_box)
+            st.session_state["wind_check_stats"] = stats
+            progress_bar.progress(1.0)
+            status_box.success(f"Forecast check finished: {stats['successful_locations']:,}/{stats['unique_locations']:,} unique forecast locations succeeded; results applied to {stats['premises']:,} premises.")
+            st.session_state["wind_alerts"] = alerts
+            st.session_state["wind_alert_errors"] = errors
+            st.session_state["wind_checked_at"] = datetime.now().astimezone().strftime("%d %b %Y %H:%M %Z")
+            st.session_state["_last_auto_tick"] = auto_tick
+            if email_enabled and not alerts.empty:
+                log = pd.read_csv(ALERT_LOG) if ALERT_LOG.exists() else pd.DataFrame(columns=["alert_key"])
+                sent = set(log.get("alert_key", pd.Series(dtype=str)).astype(str))
+                new_rows = []
+                for _, row in alerts.iterrows():
+                    key = "|".join(str(row.get(c, "")) for c in ["EPL", "Forecast time (Sydney)", "Alert triggered by"])
+                    if key not in sent:
+                        new_rows.append((key, row.to_dict()))
+                if new_rows:
+                    try:
+                        send_alert_email(pd.DataFrame([r for _, r in new_rows]), smtp_cfg)
+                        updated = pd.concat([log, pd.DataFrame([{"alert_key": k} for k, _ in new_rows])], ignore_index=True).drop_duplicates("alert_key")
+                        updated.to_csv(ALERT_LOG, index=False)
+                        st.session_state["email_status"] = f"Emailed {len(new_rows)} new alert rows."
+                    except Exception as exc:
+                        st.session_state["email_status"] = f"Email sending failed: {exc}"
+        if "wind_checked_at" in st.session_state:
+            st.caption(f"Last forecast check: {st.session_state['wind_checked_at']}")
+            if st.session_state.get("email_status"): st.caption(st.session_state["email_status"])
+            alerts = st.session_state.get("wind_alerts", pd.DataFrame())
+            stats = st.session_state.get("wind_check_stats", {})
+            errors = st.session_state.get("wind_alert_errors", [])
+            if errors:
+                st.warning(f"Incomplete forecast coverage: {len(errors):,} coordinate group(s) failed even after retries. Failed locations are UNKNOWN, not clear/no-alert locations.")
+            if alerts.empty and not errors:
+                st.success("No threshold exceedances found in the last completed check.")
+            elif alerts.empty and errors:
+                st.info("No alerts were returned for successful locations. Failed locations remain unchecked; this is not an all-clear.")
+            else:
+                st.warning(f"{len(alerts):,} forecast time slots meet at least one threshold across all checked premises.")
+                # Replace numeric bearings with a 16-point compass direction.
+                if "Wind direction (°)" in alerts.columns:
+                    def compass_direction(value):
+                        if pd.isna(value):
+                            return "Unknown"
+                        labels = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+                                  "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+                        return labels[int((float(value) % 360 + 11.25) // 22.5) % 16]
+                    alerts = alerts.copy()
+                    alerts["Wind direction"] = alerts["Wind direction (°)"].apply(compass_direction)
+                    alerts.drop(columns=["Wind direction (°)"], inplace=True)
+                    st.session_state["wind_alerts"] = alerts
+                st.markdown("**Filter alerts by area**")
+                f1, f2 = st.columns(2)
+                suburb_values = sorted(alerts.get("Suburb", pd.Series(dtype=str)).dropna().astype(str).unique().tolist())
+                lga_values = sorted(alerts.get("LGA", pd.Series(dtype=str)).dropna().astype(str).unique().tolist())
+                chosen_suburbs = f1.multiselect("Suburb", suburb_values, placeholder="All suburbs")
+                chosen_lgas = f2.multiselect("Local government area (LGA)", lga_values, placeholder="All LGAs")
+                filtered_alerts = alerts.copy()
+                if chosen_suburbs:
+                    filtered_alerts = filtered_alerts[filtered_alerts["Suburb"].astype(str).isin(chosen_suburbs)]
+                if chosen_lgas:
+                    filtered_alerts = filtered_alerts[filtered_alerts["LGA"].astype(str).isin(chosen_lgas)]
+                st.write(f"Showing **{len(filtered_alerts):,}** of **{len(alerts):,}** alert time slots.")
+                display_cols = [c for c in ["EPL", "Premises", "Suburb", "LGA", "Forecast time (Sydney)", "Wind speed (km/h)", "Wind gust (km/h)", "Wind direction", "Alert triggered by"] if c in filtered_alerts.columns]
+                st.dataframe(filtered_alerts[display_cols], use_container_width=True, hide_index=True)
+                st.download_button("Download filtered alerts CSV", filtered_alerts.to_csv(index=False).encode(), "epawindwatch_alerts.csv", "text/csv")
+            if errors:
+                with st.expander(f"{len(errors)} forecast lookup errors after retries"): st.write("\n".join(errors))
+
+
+
+with main_purpleair_tab:
+    st.subheader("PurpleAir air quality and particulate intelligence")
+    st.caption("Public outdoor PurpleAir sensor observations across NSW, alongside EPL premises. PM2.5 readings are supplementary screening information, not regulatory monitoring or proof of source.")
+
+    def purpleair_colour(value):
+        # Visual display bands only; these are not health categories or regulatory thresholds.
+        if pd.isna(value): return "#808080"
+        if value < 5: return "#2b83ba"
+        if value < 15: return "#abdda4"
+        if value < 25: return "#fdae61"
+        return "#d7191c"
+
+    if not purpleair_key:
+        st.info('PurpleAir is not connected. Add `PURPLEAIR_API_KEY = "..."` to Streamlit Community Cloud → Manage app → Settings → Secrets.')
+    else:
+        @st.cache_data(ttl=60 * 60, show_spinner=False)
+        def cached_purpleair_history(_api_key, sensor_id, start_ts, end_ts, average_minutes):
+            return fetch_purpleair_sensor_history(_api_key, sensor_id, start_ts, end_ts, average=average_minutes)
+
+        @st.cache_data(ttl=10 * 60, show_spinner=False)
+        def cached_purpleair_sensors(_api_key, max_age_seconds=604800):
+            # Leading underscore prevents the secret itself being used as a cache-key component.
+            return fetch_purpleair_sensors(_api_key, max_age=max_age_seconds)
+
+        dust_a, dust_b, dust_c = st.columns(3)
+        with dust_a:
+            pm_threshold = st.number_input("PM2.5 screening alert threshold (µg/m³)", min_value=5.0, max_value=250.0, value=25.0, step=5.0, key="pa_pm_threshold")
+        with dust_b:
+            history_hours = st.selectbox("Historical review period", [24, 48, 72, 168], index=2, format_func=lambda x: "7 days" if x == 168 else f"{x} hours", key="pa_history_period")
+        with dust_c:
+            history_average = st.selectbox("Historical averaging", [10, 30, 60, 360, 1440], index=2, format_func=lambda x: {10:"10 minutes",30:"30 minutes",60:"1 hour",360:"6 hours",1440:"24 hours"}[x], key="pa_history_average")
+        st.caption("The PM2.5 trigger is a configurable operational screening threshold, not an EPA standard or health guideline. PM2.5 is particulate matter and does not identify dust as the source.")
+        ptab_map, ptab_near = st.tabs(["NSW statewide sensors and history", "Sensors near an EPL premises"])
+        with ptab_map:
+            st.caption("Outdoor sensors reporting within the last 7 days are requested. Check each sensor's last-reported time; old readings may be stale.")
+            if st.button("Refresh PurpleAir sensor data", key="refresh_purpleair_statewide"):
+                cached_purpleair_sensors.clear()
+            try:
+                with st.spinner("Loading public outdoor PurpleAir sensors across NSW…"):
+                    pa_sensors = cached_purpleair_sensors(purpleair_key)
+                if pa_sensors.empty:
+                    st.warning("PurpleAir returned no outdoor sensors in the NSW map area.")
                 else:
-                    nearby_source = nearby_source.copy()
-                    nearby_source["distance_km"] = haversine_distances_km(
-                        pa_selected["lat"], pa_selected["lon"],
-                        nearby_source["latitude"], nearby_source["longitude"]
-                    )
-                    nearby = nearby_source[nearby_source["distance_km"] <= float(pa_radius)].copy()
-                    nearby["Last reported (UTC)"] = pd.to_datetime(nearby.get("last_seen"), unit="s", utc=True, errors="coerce")
-                    nearby["Age (hours)"] = (pd.Timestamp.now(tz="UTC") - nearby["Last reported (UTC)"]).dt.total_seconds() / 3600
-                    nearby["PM2.5 (µg/m³)"] = pd.to_numeric(nearby.get("pm2.5_atm"), errors="coerce")
-                    nearby.sort_values("distance_km", inplace=True)
-                    st.write(f"**{len(nearby):,}** outdoor sensor(s) found within {pa_radius} km.")
-                    if nearby.empty:
-                        st.info("No PurpleAir outdoor sensors were found within this radius. Try 10 km.")
-                    else:
-                        nearby_cols = ["sensor_index", "name", "distance_km", "PM2.5 (µg/m³)", "Last reported (UTC)", "Age (hours)"]
-                        st.dataframe(nearby[nearby_cols].round({"distance_km": 2, "PM2.5 (µg/m³)": 1, "Age (hours)": 1}), use_container_width=True, hide_index=True)
-                    near_map = folium.Map(location=[float(pa_selected["lat"]), float(pa_selected["lon"])], zoom_start=12)
-                    folium.Marker(
-                        [float(pa_selected["lat"]), float(pa_selected["lon"])],
-                        tooltip=f"EPL {pa_selected['epl']} – premises location",
-                        popup=str(pa_selected["full_address"]),
-                        icon=folium.Icon(color="blue", icon="industry", prefix="fa")
-                    ).add_to(near_map)
-                    for _, sensor in nearby.iterrows():
+                    now_utc = pd.Timestamp.now(tz="UTC")
+                    pa_sensors = pa_sensors.copy()
+                    pa_sensors["reported_at"] = pd.to_datetime(pa_sensors.get("last_seen"), unit="s", utc=True, errors="coerce")
+                    pa_sensors["age_hours"] = (now_utc - pa_sensors["reported_at"]).dt.total_seconds() / 3600
+                    pa_sensors["PM2.5 (µg/m³)"] = pd.to_numeric(pa_sensors.get("pm2.5_atm"), errors="coerce")
+                    st.metric("Outdoor sensors returned", f"{len(pa_sensors):,}")
+                    live_hits = pa_sensors[pd.to_numeric(pa_sensors["pm2.5_atm"], errors="coerce") >= pm_threshold].copy()
+                    st.metric("Live PM2.5 screening alerts", f"{len(live_hits):,}")
+                    if not live_hits.empty:
+                        st.warning(f"{len(live_hits)} sensor(s) currently report PM2.5 at or above {pm_threshold:.1f} µg/m³. Review timestamps and nearby context.")
+                        st.dataframe(live_hits[["sensor_index", "name", "pm2.5_atm", "last_seen", "latitude", "longitude"]].rename(columns={"pm2.5_atm":"PM2.5 (µg/m³)"}).sort_values("PM2.5 (µg/m³)", ascending=False), use_container_width=True, hide_index=True)
+                    st.caption("Marker colours are visual concentration bands only, not health categories or regulatory thresholds.")
+                    sensor_map = folium.Map(location=[-32.4, 147.0], zoom_start=5, tiles="OpenStreetMap")
+                    for _, sensor in pa_sensors.iterrows():
                         pm = sensor.get("PM2.5 (µg/m³)")
-                        seen = sensor.get("Last reported (UTC)")
+                        seen = sensor.get("reported_at")
                         seen_text = seen.strftime("%d %b %Y %H:%M UTC") if pd.notna(seen) else "Unknown"
-                        pm_text = f"{float(pm):.1f} µg/m³" if pd.notna(pm) else "unavailable"
+                        age_text = f"{float(sensor['age_hours']):.1f} hours ago" if pd.notna(sensor.get("age_hours")) else "Unknown"
+                        pm_text = f"{float(pm):.1f} µg/m³" if pd.notna(pm) else "Not available"
                         popup = folium.Popup(
                             f"<b>{sensor.get('name', 'PurpleAir sensor')}</b><br>"
-                            f"Distance: {sensor['distance_km']:.2f} km<br>"
-                            f"PM2.5: {pm_text}<br>Last reported: {seen_text}",
+                            f"Sensor ID: {sensor.get('sensor_index', 'Unknown')}<br>"
+                            f"PM2.5: {pm_text}<br>Last reported: {seen_text}<br>Age: {age_text}",
                             max_width=300
                         )
                         folium.CircleMarker(
                             [float(sensor["latitude"]), float(sensor["longitude"])],
-                            radius=6, color=purpleair_colour(pm), fill=True, fill_opacity=0.85,
-                            popup=popup
-                        ).add_to(near_map)
-                    st_folium(near_map, use_container_width=True, height=500, key="purpleair_nearby_map")
-                    st.caption("Distances are straight-line distances from the saved EPL coordinate, which may be an address point rather than the operational boundary.")
-                    near_live_hits = nearby[pd.to_numeric(nearby["PM2.5 (µg/m³)"], errors="coerce") >= pm_threshold]
-                    if not near_live_hits.empty:
-                        st.warning(f"LIVE SCREENING ALERT: {len(near_live_hits)} nearby sensor(s) report PM2.5 at or above {pm_threshold:.1f} µg/m³.")
-                    else:
-                        st.success("No nearby sensor currently exceeds the configured PM2.5 screening trigger. This is not an all-clear for the premises.")
-                    st.markdown("#### Historical PM2.5 review near this EPL")
-                    near_ids = [int(x) for x in nearby["sensor_index"].dropna().tolist()]
-                    near_labels = {int(r.sensor_index): f"{int(r.sensor_index)} — {r.get('name','PurpleAir sensor')} ({r['distance_km']:.1f} km)" for _, r in nearby.dropna(subset=["sensor_index"]).iterrows()}
-                    selected_near_ids = st.multiselect("Choose nearby sensors for historical review (maximum 10)", near_ids, default=near_ids[:min(5, len(near_ids))], format_func=lambda x: near_labels.get(x, str(x)), key="pa_near_hist_ids")
-                    if len(selected_near_ids) > 10:
+                            radius=5, color=purpleair_colour(pm), fill=True, fill_opacity=0.8,
+                            weight=1, popup=popup
+                        ).add_to(sensor_map)
+                    st_folium(sensor_map, use_container_width=True, height=560, key="purpleair_nsw_map")
+                    show_cols = ["sensor_index", "name", "latitude", "longitude", "PM2.5 (µg/m³)", "reported_at", "age_hours"]
+                    st.dataframe(pa_sensors[show_cols].sort_values("age_hours", na_position="last"), use_container_width=True, hide_index=True)
+                    st.caption("Source: PurpleAir public sensor API. Sensor density and availability vary. These readings are not equivalent to regulatory reference monitoring.")
+                    st.markdown("#### Historical PM2.5 review — statewide sensors")
+                    hist_candidates = pa_sensors.dropna(subset=["sensor_index"]).copy()
+                    hist_candidates["pm2.5_atm"] = pd.to_numeric(hist_candidates["pm2.5_atm"], errors="coerce")
+                    hist_candidates = hist_candidates.sort_values("pm2.5_atm", ascending=False, na_position="last")
+                    hist_labels = {int(r.sensor_index): f"{int(r.sensor_index)} — {r.get('name','PurpleAir sensor')} (live {r.get('pm2.5_atm', float('nan')):.1f} µg/m³)" if pd.notna(r.get('pm2.5_atm')) else f"{int(r.sensor_index)} — {r.get('name','PurpleAir sensor')}" for _, r in hist_candidates.iterrows()}
+                    hist_ids = list(hist_labels)
+                    selected_hist_ids = st.multiselect("Choose up to 10 NSW sensors for historical review", hist_ids, default=hist_ids[:min(5, len(hist_ids))], format_func=lambda x: hist_labels[x], key="pa_state_hist_ids")
+                    if len(selected_hist_ids) > 10:
                         st.warning("Historical review is limited to 10 sensors per request to manage API usage.")
-                        selected_near_ids = selected_near_ids[:10]
-                    if st.button("Load nearby historical readings", key="pa_near_history_btn", disabled=not selected_near_ids):
+                        selected_hist_ids = selected_hist_ids[:10]
+                    if st.button("Load statewide sensor history", key="pa_state_history_btn", disabled=not selected_hist_ids):
                         end_ts = int(pd.Timestamp.now(tz="UTC").timestamp())
                         start_ts = end_ts - int(history_hours) * 3600
                         hist_frames = []
-                        with st.spinner("Retrieving nearby sensor history…"):
-                            for sid in selected_near_ids:
+                        with st.spinner("Retrieving historical PurpleAir readings…"):
+                            for sid in selected_hist_ids:
                                 h = cached_purpleair_history(purpleair_key, int(sid), start_ts, end_ts, int(history_average))
                                 if not h.empty:
                                     h["sensor_index"] = int(sid)
-                                    h["sensor_name"] = near_labels.get(int(sid), str(sid))
+                                    h["sensor_name"] = hist_labels[int(sid)]
                                     hist_frames.append(h)
                         if hist_frames:
                             hist_all = pd.concat(hist_frames, ignore_index=True)
@@ -537,136 +446,235 @@ else:
                             st.dataframe(hist_all[["sensor_index", "sensor_name", "datetime_utc", "pm2.5_atm", "PM2.5 alert"]].rename(columns={"pm2.5_atm":"PM2.5 (µg/m³)"}), use_container_width=True, hide_index=True)
                             chart = hist_all.pivot_table(index="datetime_utc", columns="sensor_name", values="pm2.5_atm", aggfunc="mean").sort_index()
                             st.line_chart(chart, y_label="PM2.5 (µg/m³)")
-                            st.download_button("Download nearby historical readings CSV", hist_all.to_csv(index=False).encode(), "windwatch_purpleair_nearby_history.csv", "text/csv")
+                            st.download_button("Download statewide historical readings CSV", hist_all.to_csv(index=False).encode(), "windwatch_purpleair_statewide_history.csv", "text/csv")
                         else:
-                            st.info("No historical readings were returned for the selected nearby sensors and period.")
+                            st.info("No historical readings were returned for the selected sensors and period.")
             except Exception as exc:
-                st.error(f"Could not retrieve nearby PurpleAir sensors: {exc}")
+                st.error(f"Could not load PurpleAir data: {exc}")
 
-
-
-st.divider()
-st.subheader("Odour and NSW air-quality intelligence")
-st.caption("Combines publicly published EPA hydrogen sulphide monitoring information with the NSW Air Quality Monitoring Network API. H₂S source pages may provide historical charts but do not currently expose a documented public data API; the NSW Air Quality API provides machine-readable hourly pollutant and meteorological observations.")
-
-h2s_tab, nsw_air_tab = st.tabs(["EPA hydrogen sulphide (H₂S)", "NSW Air Quality API"])
-with h2s_tab:
-    st.markdown("#### Public EPA H₂S monitoring investigations")
-    st.info("The EPA publishes interactive historical H₂S charts for selected investigations. These pages are linked below. They are not a live statewide H₂S network, and the EPA pages do not document a machine-readable feed for WindWatch to automatically ingest. The chart data should not be interpreted as live if the monitoring program has ended.")
-    h2s_sources = [
-        ("Revesby and Condell Park", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates/greater-sydney/revesby-and-condell-park-odours", "Five community H₂S monitors; sampling every 10 minutes. Program discontinued October 2026; historical charts remain available."),
-        ("Forbes – Daroobalgie", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates/central-west-far-west-and-orana/forbes-odours", "Five community H₂S monitors; installed October 2026. EPA reports current investigation and publishes monitor charts; readings are sampled every 10 minutes."),
-        ("Sydney Olympic Park", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates/greater-sydney/sydney-olympic-park-odours", "Five community H₂S monitors operated November/December 2025 to June 2026; historical charts remain available."),
-        ("Tumut – Bellettes Landfill", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates-on-issues/Odour-investigations/Tumut-odours", "H₂S monitors around the landfill; EPA says readings are published on the investigation page and updated twice weekly. Historical data can also be requested."),
-        ("Minchinbury", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates-on-issues/Odour-investigations/Minchinbury-odours", "Historical H₂S monitoring; temporary monitors were decommissioned in November 2023. Historical data can be requested from the EPA."),
-        
-    ]
-    for title, url, description in h2s_sources:
-        st.markdown(f"**[{title}]({url})**  \n{description}")
-    h2s_choice = st.selectbox("View an EPA H₂S monitoring source", [x[0] for x in h2s_sources], key="h2s_source_view")
-    selected_h2s = next(x for x in h2s_sources if x[0] == h2s_choice)
-    with st.expander("Open source page and historical charts inside WindWatch", expanded=False):
-        import streamlit.components.v1 as components
-        components.iframe(selected_h2s[1], height=720, scrolling=True)
-    st.warning("H₂S is one odour-related gas, not a measure of all odours. Its presence does not identify a source or establish a licence breach. These EPA charts are displayed from the source website; WindWatch does not yet ingest their underlying numerical chart series because the EPA pages do not document a public data API.")
-
-with nsw_air_tab:
-    st.markdown("#### NSW Air Quality Monitoring Network")
-    st.markdown("The NSW API provides hourly observations, station coordinates and pollutant/meteorological parameter descriptions. Data is updated hourly; historical observations can also be requested. [Official API documentation](https://www.airquality.nsw.gov.au/air-quality-data-services/air-quality-api) · [API explorer](https://data.airquality.nsw.gov.au/docs/index.html)")
-    @st.cache_data(ttl=60 * 60, show_spinner=False)
-    def cached_nsw_air_sites():
-        return fetch_nsw_air_sites()
-    @st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
-    def cached_nsw_air_parameters():
-        return fetch_nsw_air_parameters()
-    @st.cache_data(ttl=30 * 60, show_spinner=False)
-    def cached_nsw_air_latest():
-        return fetch_nsw_air_observations({})
-    @st.cache_data(ttl=60 * 60, show_spinner=False)
-    def cached_nsw_air_history(payload_json):
-        import json
-        return fetch_nsw_air_observations(json.loads(payload_json))
-
-    try:
-        if st.button("Refresh NSW Air Quality data", key="refresh_nsw_air"):
-            cached_nsw_air_sites.clear(); cached_nsw_air_parameters.clear(); cached_nsw_air_latest.clear()
-        sites_df = cached_nsw_air_sites()
-        params_df = cached_nsw_air_parameters()
-        latest_df = cached_nsw_air_latest()
-        if sites_df.empty:
-            st.warning("The NSW API returned no station metadata.")
-        else:
-            st.metric("Monitoring stations in API", f"{len(sites_df):,}")
-            st.caption("Station metadata supplied by the NSW Government API.")
-            st.dataframe(sites_df, use_container_width=True, hide_index=True)
-        if not params_df.empty:
-            st.markdown("**Available pollutant and weather parameters**")
-            st.dataframe(params_df, use_container_width=True, hide_index=True)
-        if not latest_df.empty:
-            st.markdown("#### Latest available observations")
-            st.metric("Observation records returned", f"{len(latest_df):,}")
-            st.dataframe(latest_df, use_container_width=True, hide_index=True)
-            st.download_button("Download latest NSW observations CSV", latest_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_latest.csv", "text/csv")
-        else:
-            st.info("The API returned no current observations. Try refreshing later or use historical search below.")
-
-        st.markdown("#### Historical NSW air-quality observations")
-        def find_col(df, candidates):
-            lookup = {str(c).lower().replace("_", "").replace(" ", ""): c for c in df.columns}
-            for candidate in candidates:
-                key = candidate.lower().replace("_", "").replace(" ", "")
-                if key in lookup: return lookup[key]
-            return None
-        site_id_col = find_col(sites_df, ["Site_Id", "SiteId", "Site ID", "SiteCode"])
-        site_name_col = find_col(sites_df, ["Site_Name", "SiteName", "Name"])
-        param_name_col = find_col(params_df, ["ParameterCode", "Parameter", "Parameter_Name", "Name"])
-        if site_id_col and not sites_df.empty:
-            site_frame = sites_df.copy()
-            site_frame[site_id_col] = pd.to_numeric(site_frame[site_id_col], errors="coerce")
-            site_frame = site_frame.dropna(subset=[site_id_col])
-            site_frame["_label"] = site_frame.apply(lambda r: f"{int(r[site_id_col])} — {r[site_name_col] if site_name_col else 'Monitoring station'}", axis=1)
-            site_labels = dict(zip(site_frame["_label"], site_frame[site_id_col].astype(int)))
-            selected_site_labels = st.multiselect("Select monitoring stations", list(site_labels), default=list(site_labels)[:3], max_selections=10, key="nsw_air_sites_history")
-        else:
-            site_labels = {}
-            selected_site_labels = []
-            st.warning("Station identifier fields could not be recognised in the API response. Latest data is still shown above; historical station selection is unavailable until the API schema is reviewed.")
-        if param_name_col and not params_df.empty:
-            param_values = sorted(params_df[param_name_col].dropna().astype(str).unique().tolist())
-        else:
-            param_values = ["PM2.5", "PM10", "NO2", "SO2", "O3", "CO"]
-        preferred = [x for x in ["PM2.5", "PM10", "NO2", "SO2", "O3", "CO"] if x in param_values]
-        selected_parameters = st.multiselect("Pollutants / parameters", param_values, default=preferred[:2], max_selections=8, key="nsw_air_parameters_history")
-        hdate1, hdate2 = st.columns(2)
-        start_date = hdate1.date_input("Start date", value=pd.Timestamp.now().date() - pd.Timedelta(days=3), key="nsw_air_start")
-        end_date = hdate2.date_input("End date", value=pd.Timestamp.now().date() - pd.Timedelta(days=1), key="nsw_air_end")
-        if st.button("Load historical NSW observations", key="load_nsw_air_history", disabled=not (selected_site_labels and selected_parameters and start_date <= end_date)):
-            import json
-            site_ids = [site_labels[x] for x in selected_site_labels]
-            payload = build_nsw_air_history_request(site_ids, selected_parameters, start_date.isoformat(), end_date.isoformat())
-            with st.spinner("Requesting historical hourly observations from NSW…"):
-                hist_df = cached_nsw_air_history(json.dumps(payload, sort_keys=True))
-            if hist_df.empty:
-                st.info("No historical observations were returned for this selection.")
+        with ptab_near:
+            located_for_pa = premises[premises["lat"].notna() & premises["lon"].notna()].copy()
+            if located_for_pa.empty:
+                st.info("No EPL premises currently have saved coordinates.")
             else:
-                st.metric("Historical observations returned", f"{len(hist_df):,}")
-                st.dataframe(hist_df, use_container_width=True, hide_index=True)
-                st.download_button("Download historical NSW observations CSV", hist_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_history.csv", "text/csv")
-    except Exception as exc:
-        st.error(f"NSW Air Quality API could not be loaded: {exc}")
-        st.caption("Check the official API status and retry. The NSW Air Quality API does not require a WindWatch API key.")
+                pa_choices = located_for_pa.copy()
+                pa_choices["display"] = pa_choices.apply(
+                    lambda r: f"EPL {r['epl']} — {r['premises_name']} — {r['full_address']}", axis=1
+                )
+                pa_selected_display = st.selectbox("Select an EPL premises", pa_choices["display"].tolist(), key="purpleair_epl_select")
+                pa_selected = pa_choices.loc[pa_choices["display"].eq(pa_selected_display)].iloc[0]
+                pa_radius = st.radio("Search radius", [5, 10], horizontal=True, format_func=lambda x: f"{x} km", key="purpleair_radius")
+                try:
+                    with st.spinner("Finding nearby PurpleAir sensors…"):
+                        nearby_source = cached_purpleair_sensors(purpleair_key)
+                    if nearby_source.empty:
+                        st.info("No PurpleAir outdoor sensors were returned for NSW.")
+                    else:
+                        nearby_source = nearby_source.copy()
+                        nearby_source["distance_km"] = haversine_distances_km(
+                            pa_selected["lat"], pa_selected["lon"],
+                            nearby_source["latitude"], nearby_source["longitude"]
+                        )
+                        nearby = nearby_source[nearby_source["distance_km"] <= float(pa_radius)].copy()
+                        nearby["Last reported (UTC)"] = pd.to_datetime(nearby.get("last_seen"), unit="s", utc=True, errors="coerce")
+                        nearby["Age (hours)"] = (pd.Timestamp.now(tz="UTC") - nearby["Last reported (UTC)"]).dt.total_seconds() / 3600
+                        nearby["PM2.5 (µg/m³)"] = pd.to_numeric(nearby.get("pm2.5_atm"), errors="coerce")
+                        nearby.sort_values("distance_km", inplace=True)
+                        st.write(f"**{len(nearby):,}** outdoor sensor(s) found within {pa_radius} km.")
+                        if nearby.empty:
+                            st.info("No PurpleAir outdoor sensors were found within this radius. Try 10 km.")
+                        else:
+                            nearby_cols = ["sensor_index", "name", "distance_km", "PM2.5 (µg/m³)", "Last reported (UTC)", "Age (hours)"]
+                            st.dataframe(nearby[nearby_cols].round({"distance_km": 2, "PM2.5 (µg/m³)": 1, "Age (hours)": 1}), use_container_width=True, hide_index=True)
+                        near_map = folium.Map(location=[float(pa_selected["lat"]), float(pa_selected["lon"])], zoom_start=12)
+                        folium.Marker(
+                            [float(pa_selected["lat"]), float(pa_selected["lon"])],
+                            tooltip=f"EPL {pa_selected['epl']} – premises location",
+                            popup=str(pa_selected["full_address"]),
+                            icon=folium.Icon(color="blue", icon="industry", prefix="fa")
+                        ).add_to(near_map)
+                        for _, sensor in nearby.iterrows():
+                            pm = sensor.get("PM2.5 (µg/m³)")
+                            seen = sensor.get("Last reported (UTC)")
+                            seen_text = seen.strftime("%d %b %Y %H:%M UTC") if pd.notna(seen) else "Unknown"
+                            pm_text = f"{float(pm):.1f} µg/m³" if pd.notna(pm) else "unavailable"
+                            popup = folium.Popup(
+                                f"<b>{sensor.get('name', 'PurpleAir sensor')}</b><br>"
+                                f"Distance: {sensor['distance_km']:.2f} km<br>"
+                                f"PM2.5: {pm_text}<br>Last reported: {seen_text}",
+                                max_width=300
+                            )
+                            folium.CircleMarker(
+                                [float(sensor["latitude"]), float(sensor["longitude"])],
+                                radius=6, color=purpleair_colour(pm), fill=True, fill_opacity=0.85,
+                                popup=popup
+                            ).add_to(near_map)
+                        st_folium(near_map, use_container_width=True, height=500, key="purpleair_nearby_map")
+                        st.caption("Distances are straight-line distances from the saved EPL coordinate, which may be an address point rather than the operational boundary.")
+                        near_live_hits = nearby[pd.to_numeric(nearby["PM2.5 (µg/m³)"], errors="coerce") >= pm_threshold]
+                        if not near_live_hits.empty:
+                            st.warning(f"LIVE SCREENING ALERT: {len(near_live_hits)} nearby sensor(s) report PM2.5 at or above {pm_threshold:.1f} µg/m³.")
+                        else:
+                            st.success("No nearby sensor currently exceeds the configured PM2.5 screening trigger. This is not an all-clear for the premises.")
+                        st.markdown("#### Historical PM2.5 review near this EPL")
+                        near_ids = [int(x) for x in nearby["sensor_index"].dropna().tolist()]
+                        near_labels = {int(r.sensor_index): f"{int(r.sensor_index)} — {r.get('name','PurpleAir sensor')} ({r['distance_km']:.1f} km)" for _, r in nearby.dropna(subset=["sensor_index"]).iterrows()}
+                        selected_near_ids = st.multiselect("Choose nearby sensors for historical review (maximum 10)", near_ids, default=near_ids[:min(5, len(near_ids))], format_func=lambda x: near_labels.get(x, str(x)), key="pa_near_hist_ids")
+                        if len(selected_near_ids) > 10:
+                            st.warning("Historical review is limited to 10 sensors per request to manage API usage.")
+                            selected_near_ids = selected_near_ids[:10]
+                        if st.button("Load nearby historical readings", key="pa_near_history_btn", disabled=not selected_near_ids):
+                            end_ts = int(pd.Timestamp.now(tz="UTC").timestamp())
+                            start_ts = end_ts - int(history_hours) * 3600
+                            hist_frames = []
+                            with st.spinner("Retrieving nearby sensor history…"):
+                                for sid in selected_near_ids:
+                                    h = cached_purpleair_history(purpleair_key, int(sid), start_ts, end_ts, int(history_average))
+                                    if not h.empty:
+                                        h["sensor_index"] = int(sid)
+                                        h["sensor_name"] = near_labels.get(int(sid), str(sid))
+                                        hist_frames.append(h)
+                            if hist_frames:
+                                hist_all = pd.concat(hist_frames, ignore_index=True)
+                                hist_all["PM2.5 alert"] = hist_all["pm2.5_atm"] >= pm_threshold
+                                st.metric("Historical readings above trigger", f"{int(hist_all['PM2.5 alert'].sum()):,}")
+                                st.dataframe(hist_all[["sensor_index", "sensor_name", "datetime_utc", "pm2.5_atm", "PM2.5 alert"]].rename(columns={"pm2.5_atm":"PM2.5 (µg/m³)"}), use_container_width=True, hide_index=True)
+                                chart = hist_all.pivot_table(index="datetime_utc", columns="sensor_name", values="pm2.5_atm", aggfunc="mean").sort_index()
+                                st.line_chart(chart, y_label="PM2.5 (µg/m³)")
+                                st.download_button("Download nearby historical readings CSV", hist_all.to_csv(index=False).encode(), "windwatch_purpleair_nearby_history.csv", "text/csv")
+                            else:
+                                st.info("No historical readings were returned for the selected nearby sensors and period.")
+                except Exception as exc:
+                    st.error(f"Could not retrieve nearby PurpleAir sensors: {exc}")
 
-st.subheader("Important notes")
-st.markdown("""
-- Numerical wind forecasts come from Open-Meteo, not directly from BoM. BoM regional text forecasts are separate.
-- Automatic checks run only while this Streamlit application is open and your computer is awake. Closing the app or sleeping the Mac stops monitoring.
-- Email alerts require SMTP settings in `.streamlit/secrets.toml`. They are sent only for newly detected EPL/time/trigger combinations; the sent-alert log is stored locally.
-- Google Geocoding requires an API key and billing-enabled Google Cloud project for standard production use. Google-derived coordinates are cached for no more than 30 days and are not displayed on the non-Google map. Check your organisation's terms and approval before enabling it.
-- Google Maps and SIX Maps links are provided for manual verification. Map search results are not proof of the exact licence boundary or operational area.
-- Coordinates may represent an address point rather than the actual industrial site boundary. Review low-confidence and manually placed coordinates.
-- Forecast grid values are indicative, not on-site measurements. Alerts do not establish environmental harm or a licence breach.
-- Only premises with saved coordinates are checked. Current in-force licence status is not independently verified; no delicensed list is used.
-- v1.2 includes NSW Air Quality Network API observations and public EPA H₂S source links. NSW Air Quality API observations are hourly; EPA H₂S charts are linked source material and are not yet automatically ingested.
-- v0.9 batches up to 50 unique coordinate pairs per Open-Meteo request, limits concurrency to four batch requests, and retries transient failures up to three times with backoff. A failed location is shown as unknown, never as an all-clear.
-- Successful forecast batches are cached by Streamlit for 20 minutes while the app process remains available; a restart or cache expiry may cause requests to be made again.
-""")
+
+
+with main_odour_tab:
+    st.divider()
+    st.subheader("Odour and NSW air-quality intelligence")
+    st.caption("Combines publicly published EPA hydrogen sulphide monitoring information with the NSW Air Quality Monitoring Network API. H₂S source pages may provide historical charts but do not currently expose a documented public data API; the NSW Air Quality API provides machine-readable hourly pollutant and meteorological observations.")
+
+    h2s_tab, nsw_air_tab = st.tabs(["EPA hydrogen sulphide (H₂S)", "NSW Air Quality API"])
+    with h2s_tab:
+        st.markdown("#### Public EPA H₂S monitoring investigations")
+        st.info("The EPA publishes interactive historical H₂S charts for selected investigations. These pages are linked below. They are not a live statewide H₂S network, and the EPA pages do not document a machine-readable feed for WindWatch to automatically ingest. The chart data should not be interpreted as live if the monitoring program has ended.")
+        h2s_sources = [
+            ("Revesby and Condell Park", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates/greater-sydney/revesby-and-condell-park-odours", "Five community H₂S monitors; sampling every 10 minutes. Program discontinued October 2026; historical charts remain available."),
+            ("Forbes – Daroobalgie", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates/central-west-far-west-and-orana/forbes-odours", "Five community H₂S monitors; installed October 2026. EPA reports current investigation and publishes monitor charts; readings are sampled every 10 minutes."),
+            ("Sydney Olympic Park", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates/greater-sydney/sydney-olympic-park-odours", "Five community H₂S monitors operated November/December 2025 to June 2026; historical charts remain available."),
+            ("Tumut – Bellettes Landfill", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates-on-issues/Odour-investigations/Tumut-odours", "H₂S monitors around the landfill; EPA says readings are published on the investigation page and updated twice weekly. Historical data can also be requested."),
+            ("Minchinbury", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates-on-issues/Odour-investigations/Minchinbury-odours", "Historical H₂S monitoring; temporary monitors were decommissioned in November 2023. Historical data can be requested from the EPA."),
+            
+        ]
+        for title, url, description in h2s_sources:
+            st.markdown(f"**[{title}]({url})**  \n{description}")
+        h2s_choice = st.selectbox("View an EPA H₂S monitoring source", [x[0] for x in h2s_sources], key="h2s_source_view")
+        selected_h2s = next(x for x in h2s_sources if x[0] == h2s_choice)
+        with st.expander("Open source page and historical charts inside WindWatch", expanded=False):
+            import streamlit.components.v1 as components
+            components.iframe(selected_h2s[1], height=720, scrolling=True)
+        st.warning("H₂S is one odour-related gas, not a measure of all odours. Its presence does not identify a source or establish a licence breach. These EPA charts are displayed from the source website; WindWatch does not yet ingest their underlying numerical chart series because the EPA pages do not document a public data API.")
+
+    with nsw_air_tab:
+        st.markdown("#### NSW Air Quality Monitoring Network")
+        st.markdown("Use the official NSW Government air-quality website for the public live map, regional air-quality information and health advice. WindWatch also connects to the NSW Air Quality API for machine-readable hourly observations and historical data.")
+        st.markdown("🌐 **[Open Air Quality NSW](https://www.airquality.nsw.gov.au)** · [Air quality data services](https://www.airquality.nsw.gov.au/air-quality-data-services) · [Official API guide](https://www.airquality.nsw.gov.au/air-quality-data-services/air-quality-api)")
+        st.info("The NSW network provides hourly observations from monitoring stations, including PM₂.₅, PM₁₀, ozone, nitrogen dioxide, sulfur dioxide, carbon monoxide and meteorological measurements. The official website is the best place to view its public map and regional presentation.")
+        @st.cache_data(ttl=60 * 60, show_spinner=False)
+        def cached_nsw_air_sites():
+            return fetch_nsw_air_sites()
+        @st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
+        def cached_nsw_air_parameters():
+            return fetch_nsw_air_parameters()
+        @st.cache_data(ttl=30 * 60, show_spinner=False)
+        def cached_nsw_air_latest():
+            return fetch_nsw_air_observations({})
+        @st.cache_data(ttl=60 * 60, show_spinner=False)
+        def cached_nsw_air_history(payload_json):
+            import json
+            return fetch_nsw_air_observations(json.loads(payload_json))
+
+        try:
+            if st.button("Refresh NSW Air Quality data", key="refresh_nsw_air"):
+                cached_nsw_air_sites.clear(); cached_nsw_air_parameters.clear(); cached_nsw_air_latest.clear()
+            sites_df = cached_nsw_air_sites()
+            params_df = cached_nsw_air_parameters()
+            latest_df = cached_nsw_air_latest()
+            if sites_df.empty:
+                st.warning("The NSW API returned no station metadata.")
+            else:
+                st.metric("Monitoring stations in API", f"{len(sites_df):,}")
+                st.caption("Station metadata supplied by the NSW Government API.")
+                st.dataframe(sites_df, use_container_width=True, hide_index=True)
+            if not params_df.empty:
+                st.markdown("**Available pollutant and weather parameters**")
+                st.dataframe(params_df, use_container_width=True, hide_index=True)
+            if not latest_df.empty:
+                st.markdown("#### Latest available observations")
+                st.metric("Observation records returned", f"{len(latest_df):,}")
+                st.dataframe(latest_df, use_container_width=True, hide_index=True)
+                st.download_button("Download latest NSW observations CSV", latest_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_latest.csv", "text/csv")
+            else:
+                st.info("The API returned no current observations. Try refreshing later or use historical search below.")
+
+            st.markdown("#### Historical NSW air-quality observations")
+            def find_col(df, candidates):
+                lookup = {str(c).lower().replace("_", "").replace(" ", ""): c for c in df.columns}
+                for candidate in candidates:
+                    key = candidate.lower().replace("_", "").replace(" ", "")
+                    if key in lookup: return lookup[key]
+                return None
+            site_id_col = find_col(sites_df, ["Site_Id", "SiteId", "Site ID", "SiteCode"])
+            site_name_col = find_col(sites_df, ["Site_Name", "SiteName", "Name"])
+            param_name_col = find_col(params_df, ["ParameterCode", "Parameter", "Parameter_Name", "Name"])
+            if site_id_col and not sites_df.empty:
+                site_frame = sites_df.copy()
+                site_frame[site_id_col] = pd.to_numeric(site_frame[site_id_col], errors="coerce")
+                site_frame = site_frame.dropna(subset=[site_id_col])
+                site_frame["_label"] = site_frame.apply(lambda r: f"{int(r[site_id_col])} — {r[site_name_col] if site_name_col else 'Monitoring station'}", axis=1)
+                site_labels = dict(zip(site_frame["_label"], site_frame[site_id_col].astype(int)))
+                selected_site_labels = st.multiselect("Select monitoring stations", list(site_labels), default=list(site_labels)[:3], max_selections=10, key="nsw_air_sites_history")
+            else:
+                site_labels = {}
+                selected_site_labels = []
+                st.warning("Station identifier fields could not be recognised in the API response. Latest data is still shown above; historical station selection is unavailable until the API schema is reviewed.")
+            if param_name_col and not params_df.empty:
+                param_values = sorted(params_df[param_name_col].dropna().astype(str).unique().tolist())
+            else:
+                param_values = ["PM2.5", "PM10", "NO2", "SO2", "O3", "CO"]
+            preferred = [x for x in ["PM2.5", "PM10", "NO2", "SO2", "O3", "CO"] if x in param_values]
+            selected_parameters = st.multiselect("Pollutants / parameters", param_values, default=preferred[:2], max_selections=8, key="nsw_air_parameters_history")
+            hdate1, hdate2 = st.columns(2)
+            start_date = hdate1.date_input("Start date", value=pd.Timestamp.now().date() - pd.Timedelta(days=3), key="nsw_air_start")
+            end_date = hdate2.date_input("End date", value=pd.Timestamp.now().date() - pd.Timedelta(days=1), key="nsw_air_end")
+            if st.button("Load historical NSW observations", key="load_nsw_air_history", disabled=not (selected_site_labels and selected_parameters and start_date <= end_date)):
+                import json
+                site_ids = [site_labels[x] for x in selected_site_labels]
+                payload = build_nsw_air_history_request(site_ids, selected_parameters, start_date.isoformat(), end_date.isoformat())
+                with st.spinner("Requesting historical hourly observations from NSW…"):
+                    hist_df = cached_nsw_air_history(json.dumps(payload, sort_keys=True))
+                if hist_df.empty:
+                    st.info("No historical observations were returned for this selection.")
+                else:
+                    st.metric("Historical observations returned", f"{len(hist_df):,}")
+                    st.dataframe(hist_df, use_container_width=True, hide_index=True)
+                    st.download_button("Download historical NSW observations CSV", hist_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_history.csv", "text/csv")
+        except Exception as exc:
+            st.error(f"NSW Air Quality API could not be loaded: {exc}")
+            st.caption("Check the official API status and retry. The NSW Air Quality API does not require a WindWatch API key.")
+
+with st.expander("Important notes and data limitations", expanded=False):
+    st.subheader("Important notes")
+    st.markdown("""
+    - Numerical wind forecasts come from Open-Meteo, not directly from BoM. BoM regional text forecasts are separate.
+    - Automatic checks run only while this Streamlit application is open and your computer is awake. Closing the app or sleeping the Mac stops monitoring.
+    - Email alerts require SMTP settings in `.streamlit/secrets.toml`. They are sent only for newly detected EPL/time/trigger combinations; the sent-alert log is stored locally.
+    - Google Geocoding requires an API key and billing-enabled Google Cloud project for standard production use. Google-derived coordinates are cached for no more than 30 days and are not displayed on the non-Google map. Check your organisation's terms and approval before enabling it.
+    - Google Maps and SIX Maps links are provided for manual verification. Map search results are not proof of the exact licence boundary or operational area.
+    - Coordinates may represent an address point rather than the actual industrial site boundary. Review low-confidence and manually placed coordinates.
+    - Forecast grid values are indicative, not on-site measurements. Alerts do not establish environmental harm or a licence breach.
+    - Only premises with saved coordinates are checked. Current in-force licence status is not independently verified; no delicensed list is used.
+    - v1.3 organises Wind, PurpleAir and Odour/NSW Air Quality into separate main tabs. NSW Air Quality API observations are hourly; EPA H₂S charts are linked source material and are not yet automatically ingested.
+    - v0.9 batches up to 50 unique coordinate pairs per Open-Meteo request, limits concurrency to four batch requests, and retries transient failures up to three times with backoff. A failed location is shown as unknown, never as an all-clear.
+    - Successful forecast batches are cached by Streamlit for 20 minutes while the app process remains available; a restart or cache expiry may cause requests to be made again.
+    """)

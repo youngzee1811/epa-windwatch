@@ -73,3 +73,12 @@ If the app uses Google Geocoding or SMTP, configure secrets in Streamlit Cloud's
 - NSW network measures conventional air pollutants and meteorology, including PM2.5, PM10, NO₂, SO₂, O₃, CO and weather variables. It is not a general odour or H₂S monitoring network.
 - H₂S is one odour-related gas and does not represent all odours. Neither H₂S detections nor general air-quality observations independently identify an emission source or establish a licence breach. Consider wind, monitor location, background conditions, complaints, field observations and other evidence.
 - Data sources: NSW Air Quality API (Creative Commons Attribution; attribute NSW Government) and EPA investigation pages. Verify current source availability and agency approval before operational use.
+
+## v1.3 navigation and NSW Air Quality website
+
+The main WindWatch screen is organised into three top-level tabs:
+- **Wind** — licence register, premises lookup/geocoding, BoM regional text forecast and wind screening/alerts.
+- **PurpleAir** — statewide and EPL-nearby PM2.5 live and historical sensor views.
+- **Odour & NSW Air Quality** — public EPA H2S investigation pages and NSW Air Quality Network observations/history.
+
+The NSW Air Quality section now prominently links to the official public website at https://www.airquality.nsw.gov.au/, as well as the official data services and API guide. The API connection remains the data integration for machine-readable hourly and historical observations; the public website is the official place to view the live map, regional air-quality information and health advice.
