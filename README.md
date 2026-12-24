@@ -99,3 +99,18 @@ Noise Watch now displays actual published NSW port-noise monitoring evidence rat
 - EPL lookup maps register suburb/address to a known port precinct only for report discovery; it does not attribute a noise result to the EPL.
 
 Source data are report-based, not a unified live statewide noise feed. Raw metrics and conclusions must be interpreted with each report's own context and cannot be compared without checking metric, averaging period, receiver, weather exclusions and applicable licence criteria.
+
+
+## v2.3 — Environmental Monitoring AI Assistant
+
+Adds a fourth tab that uses the OpenAI Responses API to answer questions about the dashboard's Wind Watch, Air Watch and Noise Watch information. It passes the current session's available wind alerts, PurpleAir sensor rows, NSW Air Quality observations, noise report measurements and a small EPL register sample to the model. The assistant is instructed to identify missing/stale data, distinguish forecasts from observations, distinguish station-level air-quality categories from pollutant concentrations, and avoid source attribution or compliance determinations.
+
+### Setup
+Add these secrets in Streamlit Community Cloud (Settings → Secrets):
+```toml
+OPENAI_API_KEY = "your_openai_api_key"
+OPENAI_MODEL = "gpt-6.3-astra"
+```
+The OpenAI Python SDK is added to requirements.txt. API use is billed separately from ChatGPT subscriptions. Keep the API key in Streamlit Secrets only; never commit it to GitHub.
+
+The AI only analyses data already loaded in the current Streamlit session. Refresh the relevant dashboard sections first. It does not automatically fetch missing live feeds or search the web. This is a demonstration implementation and requires testing against live app data and organisational security approval before operational use.

@@ -93,7 +93,7 @@ c3.metric("Premises with coordinates", f"{premises['lat'].notna().sum():,}")
 approx_count = int(premises.get("coordinate_quality", pd.Series("", index=premises.index)).astype(str).str.contains("approx", case=False, na=False).sum())
 c4.metric("Approximate coordinates", f"{approx_count:,}")
 
-main_wind_tab, main_air_tab, main_noise_tab = st.tabs(["🌬️ Wind Watch", "🌫️ Air Watch", "🔊 Noise Watch"])
+main_wind_tab, main_air_tab, main_noise_tab, main_ai_tab = st.tabs(["🌬️ Wind Watch", "🌫️ Air Watch", "🔊 Noise Watch", "🤖 AI Assistant"])
 
 with main_wind_tab:
     with st.expander("BoM public NSW regional forecast", expanded=False):
@@ -928,3 +928,118 @@ with st.expander("Important notes and data limitations", expanded=False):
     - v0.9 batches up to 50 unique coordinate pairs per Open-Meteo request, limits concurrency to four batch requests, and retries transient failures up to three times with backoff. A failed location is shown as unknown, never as an all-clear.
     - Successful forecast batches are cached by Streamlit for 20 minutes while the app process remains available; a restart or cache expiry may cause requests to be made again.
     """)
+
+with main_ai_tab:
+    st.subheader("Environmental Monitoring AI Assistant")
+    st.caption("Ask questions about Wind Watch, Air Watch and Noise Watch. Answers are based on information currently available in this dashboard.")
+
+    def _ai_frame_summary(frame, columns=None, max_rows=35):
+        if not isinstance(frame, pd.DataFrame) or frame.empty:
+            return "No data currently loaded in this dashboard section."
+        view = frame.copy()
+        if columns:
+            keep = [c for c in columns if c in view.columns]
+            if keep:
+                view = view[keep]
+        view = view.head(max_rows)
+        return view.to_csv(index=False)
+
+    def _build_monitoring_context():
+        chunks = []
+        chunks.append(f"Dashboard generated at: {pd.Timestamp.now(tz='Australia/Sydney').isoformat()}")
+        chunks.append(f"EPL register records: {len(premises)}")
+        if "epl" in premises.columns:
+            located = premises[premises.get("lat").notna() & premises.get("lon").notna()] if "lat" in premises and "lon" in premises else premises.iloc[0:0]
+            chunks.append(f"EPLs with coordinate values: {len(located)}")
+            chunks.append("EPL register sample (first 25):\n" + _ai_frame_summary(premises, ["epl", "premises_name", "full_address", "lga", "activities", "lat", "lon", "coordinate_quality"], 25))
+
+        wind_data = st.session_state.get("wind_alerts", pd.DataFrame())
+        chunks.append("WIND WATCH alerts:\n" + _ai_frame_summary(wind_data, None, 35))
+
+        pa_data = globals().get("pa_sensors", pd.DataFrame())
+        if isinstance(pa_data, pd.DataFrame) and not pa_data.empty:
+            chunks.append("PURPLEAIR latest sensor data:\n" + _ai_frame_summary(pa_data, ["sensor_index", "name", "latitude", "longitude", "pm2.5_atm", "reported_at", "age_hours", "Nearest EPL distance (km)", "Nearby EPLs"], 40))
+        else:
+            chunks.append("PURPLEAIR: No current sensor dataframe is loaded in this session. The AI must not claim it has checked live PurpleAir data.")
+
+        nsw_data = globals().get("latest_df", pd.DataFrame())
+        if isinstance(nsw_data, pd.DataFrame) and not nsw_data.empty:
+            chunks.append("NSW AIR QUALITY latest observations:\n" + _ai_frame_summary(nsw_data, ["Monitoring station", "Observation period", "Parameter", "Reading", "Units", "Averaging period", "Air quality category", "Determining pollutant", "Determining pollutant reading", "Determining pollutant units", "PM2.5 (µg/m³)", "PM10 (µg/m³)", "Nearest EPL distance (km)", "Nearby EPLs"], 60))
+        else:
+            chunks.append("NSW AIR QUALITY: No current observations dataframe is loaded in this session. The AI must not claim it has checked live NSW observations.")
+
+        noise_data = globals().get("attended", pd.DataFrame())
+        if isinstance(noise_data, pd.DataFrame) and not noise_data.empty:
+            chunks.append("NOISE WATCH — published Port Botany attended measurements:\n" + _ai_frame_summary(noise_data, None, 30))
+            chunks.append("Noise source: Hutchison Ports / SICTL January 2026 noise assessment. Measurements are receiver levels and not necessarily attributable to one operator.")
+        else:
+            chunks.append("NOISE WATCH: Published noise report measurements are not currently loaded as a dataframe.")
+        return "\n\n".join(chunks)
+
+    try:
+        openai_key = st.secrets.get("OPENAI_API_KEY", "")
+        ai_model = st.secrets.get("OPENAI_MODEL", "gpt-6.3-astra")
+    except Exception:
+        openai_key, ai_model = "", "gpt-6.3-astra"
+
+    if not openai_key:
+        st.warning("The AI Assistant is not connected yet. Add an OpenAI API key to Streamlit Secrets to activate it.")
+        st.markdown("In Streamlit Cloud → your app → Settings → Secrets, add:")
+        st.code('OPENAI_API_KEY = "your_openai_api_key"\nOPENAI_MODEL = "gpt-6.3-astra"', language="toml")
+        st.caption("Create the API key in the OpenAI API platform. API usage is billed separately from a ChatGPT subscription. Never put the key in app.py or GitHub.")
+        st.link_button("Open OpenAI API keys", "https://platform.openai.com/api-keys")
+    else:
+        st.markdown("#### Ask a monitoring question")
+        if "monitor_ai_messages" not in st.session_state:
+            st.session_state["monitor_ai_messages"] = []
+        for message in st.session_state["monitor_ai_messages"]:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+
+        prompt = st.chat_input("Ask about wind, air quality, noise or nearby EPLs…", key="monitor_ai_chat")
+        if prompt:
+            st.session_state["monitor_ai_messages"].append({"role": "user", "content": prompt})
+            with st.chat_message("user"):
+                st.markdown(prompt)
+
+            context_text = _build_monitoring_context()
+            system_instructions = (
+                "You are the Environmental Monitoring AI Assistant inside an NSW EPA internal screening dashboard. "
+                "You only assist with Wind Watch, Air Watch and Noise Watch. Do not act as a general licensing assistant. "
+                "Use only the supplied dashboard context for claims about current readings. If a dataset is absent, stale, filtered, "
+                "or unavailable, say so clearly and do not pretend to have checked it. Distinguish measured readings, forecasts, modelled "
+                "information and historical report results. Always include station/location, pollutant or noise metric, value, units, "
+                "observation/report time and available source context. If nearest EPL information is supplied, describe it as proximity "
+                "context only; never attribute pollution or noise to an EPL based only on distance or wind direction. "
+                "For NSW air quality, distinguish station-level Air Quality Category from individual PM2.5/PM10 concentrations and identify "
+                "the determining pollutant if supplied. For PurpleAir, describe it as supplementary low-cost sensor information, not a "
+                "regulatory reference measurement. For wind, distinguish forecast from observation. For noise, preserve report period, "
+                "receiver location and metric; do not compare incompatible LAeq/LA90/LAmax values. Do not make compliance determinations. "
+                "State the dashboard data timestamp and end with a short note on data limitations."
+            )
+            history = st.session_state["monitor_ai_messages"][-8:]
+            input_messages = [{"role": "system", "content": system_instructions + "\n\nCURRENT DASHBOARD DATA:\n" + context_text}]
+            input_messages.extend(history)
+            try:
+                from openai import OpenAI
+                client = OpenAI(api_key=openai_key)
+                with st.chat_message("assistant"):
+                    with st.spinner("Reviewing the available monitoring information…"):
+                        response = client.responses.create(
+                            model=ai_model,
+                            input=input_messages,
+                            max_output_tokens=1200
+                        )
+                        answer = response.output_text
+                    st.markdown(answer)
+                st.session_state["monitor_ai_messages"].append({"role": "assistant", "content": answer})
+            except Exception as exc:
+                st.error(f"The AI request failed: {exc}")
+                st.caption("Check that the API key is valid, API billing is enabled and the selected model is available to your API project.")
+
+        if st.button("Clear AI conversation", key="clear_monitor_ai"):
+            st.session_state["monitor_ai_messages"] = []
+            st.rerun()
+
+        st.caption("The assistant only sees data loaded into this Streamlit session. It does not independently refresh every source or search the entire internet. Refresh Wind, Air and Noise data first for the most useful answer.")
+
