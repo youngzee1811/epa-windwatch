@@ -37,3 +37,15 @@ If the app uses Google Geocoding or SMTP, configure secrets in Streamlit Cloud's
 - Register entries are drawn from the supplied list of licences issued; current in-force status is not independently verified. No delicensed list is used.
 - Alerts are forecast screening prompts only. They do not establish environmental harm or a licence breach.
 - Automatic refresh/checks operate only while the app is running. Cloud sleep/restart behaviour and persistence must be considered before relying on it for continuous monitoring.
+
+
+## v1.8 NSW air-quality alert correction
+
+- Preserves the NSW API `AirQualityCategory` and `DeterminingPollutant` fields separately.
+- Air-quality alert rows are based only on the station AQC supplied by the NSW API; locally inferred pollutant categories are not promoted to station alerts.
+- Displays the NSW determining pollutant and its matching observation value/units when returned.
+- Matches PM2.5 and standard PM10 by station ID, date, hour and exact parameter code. The separate Dustwatch PM10d parameter is not substituted for standard PM10.
+- De-duplicates repeated station/hour category records. If the API returns multiple values for an exact pollutant match, WindWatch flags this instead of combining them.
+- Retains 821 address/site coordinates and 534 approximate locality proxies (1,355 total).
+
+The NSW API response has not been live-verified as part of this package build. The synthetic test confirms the parsing and matching behaviour for the documented API field structure.

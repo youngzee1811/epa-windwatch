@@ -594,7 +594,7 @@ def fetch_nsw_air_observations(payload=None, timeout=60):
 
 
 def normalise_nsw_air_observations(observations, sites=None):
-    """Convert NSW Air API observations to a compact officer-friendly table."""
+    """Normalise NSW Air Quality API rows while preserving AQC provenance fields."""
     if observations is None or observations.empty:
         return pd.DataFrame()
     df = observations.copy()
@@ -609,7 +609,7 @@ def normalise_nsw_air_observations(observations, sites=None):
                 return lookup[key(candidate)]
         return None
 
-    # API returns Parameter metadata as a JSON object in some responses.
+    # The NSW API nests parameter metadata in a JSON object.
     parameter_col = find_column(df, ["Parameter", "ParameterDetails", "ParameterDescription"])
     if parameter_col:
         def parse_parameter(value):
@@ -623,27 +623,33 @@ def normalise_nsw_air_observations(observations, sites=None):
                     return {}
             return {}
         meta = df[parameter_col].apply(parse_parameter)
-        for field, candidates in {
+        metadata_fields = {
             "Parameter": ["ParameterDescription", "ParameterCode"],
-            "Units": ["Units", "UnitsDescription"],
+            "Parameter code": ["ParameterCode"],
+            "Units": ["UnitsDescription", "Units"],
             "Averaging period": ["Frequency"],
-            "Category": ["Category"],
-        }.items():
+            "Parameter category": ["Category"],
+            "Parameter subcategory": ["SubCategory"],
+        }
+        for field, candidates in metadata_fields.items():
             parsed_values = meta.apply(lambda obj: next((obj.get(c) for c in candidates if obj.get(c) not in (None, "")), None))
-            if field == "Parameter" or field not in df.columns:
+            if field == "Parameter":
+                df[field] = parsed_values.where(parsed_values.notna(), df[field] if field in df.columns else None)
+            elif field not in df.columns:
                 df[field] = parsed_values
         if parameter_col != "Parameter":
             df = df.drop(columns=[parameter_col], errors="ignore")
 
-    # Friendly aliases for common API field names.
     aliases = {
         "Site ID": ["Site_Id", "SiteId", "Site ID", "Site"],
         "Date": ["Date", "ObservationDate"],
         "Hour": ["Hour", "HourOfDay"],
         "Time period": ["HourDescription", "Hour_Description", "Period", "TimePeriod"],
         "Reading": ["Value", "ObservationValue", "Result"],
+        "Air quality category": ["AirQualityCategory", "Air Quality Category"],
+        "Determining pollutant": ["DeterminingPollutant", "Determining Pollutant"],
         "Status": ["AQC", "AirQualityCategory", "CategoryDescription"],
-        "Parameter": ["ParameterDescription", "ParameterCode", "Parameter"],
+        "Parameter": ["ParameterDescription", "ParameterCode"],
         "Units": ["Units", "UnitsDescription"],
     }
     for target, candidates in aliases.items():
@@ -652,7 +658,20 @@ def normalise_nsw_air_observations(observations, sites=None):
             if source:
                 df[target] = df[source]
 
-    # Add station names to observations; no separate raw metadata table is needed.
+    # Preserve the actual station AQC separately from any locally derived
+    # pollutant screening category added later by add_nsw_air_screening_category.
+    aqc_source = find_column(df, ["AirQualityCategory", "Air quality category", "AQC"])
+    if aqc_source:
+        df["API station AQC"] = df[aqc_source].fillna("").astype(str).str.strip()
+    elif "Status" in df.columns:
+        df["API station AQC"] = df["Status"].fillna("").astype(str).str.strip()
+    else:
+        df["API station AQC"] = ""
+    if "Air quality category" not in df.columns:
+        df["Air quality category"] = df.get("Status", "")
+    if "Status" not in df.columns:
+        df["Status"] = df["Air quality category"]
+
     if sites is not None and not sites.empty and "Site ID" in df.columns:
         site_id_col = find_column(sites, ["Site_Id", "SiteId", "Site ID", "SiteCode"])
         site_name_col = find_column(sites, ["Site_Name", "SiteName", "Name"])
@@ -664,9 +683,7 @@ def normalise_nsw_air_observations(observations, sites=None):
             df["Monitoring station"] = df[site_name_col]
             df = df.drop(columns=[site_id_col, site_name_col], errors="ignore")
 
-    # Construct one readable timestamp where possible.
     if "Date" in df.columns:
-        date_text = pd.to_datetime(df["Date"], errors="coerce")
         if "Time period" in df.columns:
             df["Observation period"] = df["Date"].astype(str) + " · " + df["Time period"].fillna("").astype(str)
         elif "Hour" in df.columns:
@@ -675,13 +692,105 @@ def normalise_nsw_air_observations(observations, sites=None):
     if "Reading" in df.columns:
         df["Reading"] = pd.to_numeric(df["Reading"], errors="coerce")
         df.loc[df["Reading"] < 0, "Data note"] = "Negative instrument value — exclude from screening"
-    if "Status" in df.columns:
-        df["Status"] = df["Status"].fillna("").astype(str).str.strip()
+    for col in ["Status", "Air quality category", "Determining pollutant"]:
+        if col in df.columns:
+            df[col] = df[col].fillna("").astype(str).str.strip()
 
-    preferred = ["Monitoring station", "Site ID", "Observation period", "Parameter", "Reading", "Units", "Averaging period", "Status", "Data note"]
+    preferred = [
+        "Monitoring station", "Site ID", "Date", "Hour", "Time period", "Observation period",
+        "Parameter", "Parameter code", "Parameter category", "Parameter subcategory",
+        "Reading", "Units", "Averaging period", "Air quality category", "API station AQC",
+        "Determining pollutant", "Status", "Data note"
+    ]
     keep = [c for c in preferred if c in df.columns]
-    # Keep a small number of useful date/time fields if present.
     return df[keep].copy() if keep else df
+
+
+def build_nsw_air_alerts(observations):
+    """Build one station/hour AQC alert with only exact pollutant-code matches.
+
+    The API's AirQualityCategory is the station category; DeterminingPollutant
+    identifies the pollutant responsible. PM10d/dustwatch is deliberately not
+    treated as the standard PM10 concentration.
+    """
+    columns = ["Monitoring station", "Observation period", "Air quality category",
+               "Determining pollutant", "Determining pollutant reading", "Determining pollutant units",
+               "PM2.5 (µg/m³)", "PM10 (µg/m³)", "Nearest EPL distance (km)", "Nearby EPLs"]
+    if observations is None or observations.empty:
+        return pd.DataFrame(columns=columns)
+    df = observations.copy()
+    for col in ["Site ID", "Date", "Hour", "Parameter", "Parameter code", "Air quality category", "Determining pollutant"]:
+        if col not in df.columns:
+            df[col] = ""
+    if "Reading" not in df.columns:
+        df["Reading"] = pd.NA
+    df["Reading"] = pd.to_numeric(df["Reading"], errors="coerce")
+    df["_site"] = df["Site ID"].astype(str)
+    df["_date"] = df["Date"].astype(str)
+    df["_hour"] = df["Hour"].astype(str)
+    df["_code"] = df["Parameter code"].fillna("").astype(str).str.upper().str.replace(r"[^A-Z0-9.]", "", regex=True)
+    if df["_code"].eq("").all():
+        df["_code"] = df["Parameter"].fillna("").astype(str).str.upper().str.replace(r"[^A-Z0-9.]", "", regex=True)
+
+    # Alert only on the category supplied by NSW for the station, never a
+    # locally inferred pollutant category.
+    category = df["API station AQC"].fillna("").astype(str).str.strip()
+    bad = df[category.str.casefold().isin(["poor", "very poor", "extremely poor"])].copy()
+    if bad.empty:
+        return pd.DataFrame(columns=columns)
+
+    # One alert per site/hour/category/determining pollutant, avoiding repeated
+    # copies of the station AQC carried on multiple pollutant observation rows.
+    bad["Air quality category"] = bad["API station AQC"].astype(str).str.strip()
+    key_cols = ["_site", "_date", "_hour", "Air quality category", "Determining pollutant"]
+    alerts = bad.drop_duplicates(subset=key_cols, keep="first").copy()
+
+    def exact_value(site, date, hour, codes):
+        matched = df[(df["_site"] == site) & (df["_date"] == date) & (df["_hour"] == hour)
+                     & df["_code"].isin(codes) & df["Reading"].notna() & (df["Reading"] >= 0)]
+        if matched.empty:
+            return "Not reported"
+        # The current feed is hourly. Do not concatenate several unlike rows.
+        vals = matched["Reading"].drop_duplicates().tolist()
+        if len(vals) > 1:
+            return "Multiple API records"
+        return f"{float(vals[0]):g}"
+
+    def determining_match(row):
+        pollutant = str(row.get("Determining pollutant", "")).strip()
+        if not pollutant:
+            return "Not supplied", ""
+        code = re.sub(r"[^A-Z0-9.]", "", pollutant.upper())
+        aliases = {
+            "PM2.5": {"PM2.5", "PM25"}, "PM25": {"PM2.5", "PM25"},
+            "PM10": {"PM10"}, "OZONE": {"OZONE", "O3"}, "O3": {"OZONE", "O3"},
+            "NO2": {"NO2"}, "NITROGENDIOXIDE": {"NO2"},
+            "SO2": {"SO2"}, "SULPHURDIOXIDE": {"SO2"}, "SULFURDIOXIDE": {"SO2"},
+            "CO": {"CO"}, "CARBONMONOXIDE": {"CO"},
+        }
+        candidates = aliases.get(code, {code})
+        matched = df[(df["_site"] == row["_site"]) & (df["_date"] == row["_date"])
+                     & (df["_hour"] == row["_hour"]) & df["_code"].isin(candidates)
+                     & df["Reading"].notna() & (df["Reading"] >= 0)]
+        if matched.empty:
+            return "Not reported", ""
+        values = matched["Reading"].drop_duplicates().tolist()
+        if len(values) != 1:
+            return "Multiple API records", ""
+        units = str(matched.iloc[0].get("Units", ""))
+        return f"{float(values[0]):g}", units
+
+    determining_pairs = alerts.apply(determining_match, axis=1)
+    alerts["Determining pollutant reading"] = determining_pairs.map(lambda pair: pair[0])
+    alerts["Determining pollutant units"] = determining_pairs.map(lambda pair: pair[1])
+    alerts["PM2.5 (µg/m³)"] = alerts.apply(lambda r: exact_value(r["_site"], r["_date"], r["_hour"], {"PM2.5", "PM25"}), axis=1)
+    alerts["PM10 (µg/m³)"] = alerts.apply(lambda r: exact_value(r["_site"], r["_date"], r["_hour"], {"PM10"}), axis=1)
+    if "Observation period" not in alerts.columns:
+        alerts["Observation period"] = alerts["_date"] + " · hour " + alerts["_hour"]
+    for col in ["Monitoring station", "Nearest EPL distance (km)", "Nearby EPLs"]:
+        if col not in alerts.columns:
+            alerts[col] = ""
+    return alerts.reindex(columns=columns).reset_index(drop=True)
 
 def build_nsw_air_history_request(site_ids, parameters, start_date, end_date):
     """Build the documented hourly-average history request for NSW Air Quality API."""
