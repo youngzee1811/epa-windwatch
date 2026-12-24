@@ -678,8 +678,21 @@ with main_odour_tab:
                     st.download_button("Download historical observations (CSV)", hist_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_history.csv", "text/csv")
 
         except Exception as exc:
-            st.error(f"NSW Air Quality API could not be loaded: {exc}")
-            st.caption("Check the official API status and retry. The NSW Air Quality API does not require a WindWatch API key.")
+            st.error(f"NSW Air Quality observations are temporarily unavailable: {exc}")
+            st.info(
+                "WindWatch has not received the observations feed. This does not mean the monitoring stations "
+                "have stopped measuring. The NSW API may be temporarily unavailable."
+            )
+            st.markdown(
+                "**Use the official alternatives while the API is unavailable:** "
+                "[Air Quality NSW live website](https://www.airquality.nsw.gov.au) · "
+                "[Air Quality Data Explorer](https://www.airquality.nsw.gov.au/air-quality-data-services/data-explorer) · "
+                "[Historical data download](https://www.airquality.nsw.gov.au/air-quality-data-services/data-download-facility)"
+            )
+            st.caption(
+                "WindWatch retries temporary API errors automatically. The API does not require a WindWatch API key. "
+                "If HTTP 500 continues, contact nswairAPI@environment.nsw.gov.au."
+            )
 
 with st.expander("Important notes and data limitations", expanded=False):
     st.subheader("Important notes")

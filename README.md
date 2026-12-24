@@ -90,3 +90,14 @@ The NSW Air Quality section now prominently links to the official public website
 - Adds station names to each observation where station metadata is available.
 - Presents observation period, reading, units and status; negative readings are flagged for screening exclusion.
 - Keeps compact station and pollutant selectors for historical queries.
+
+
+## v1.6 NSW Air Quality API resilience update
+
+- Latest-observation requests now use a genuinely empty POST body, as described in the NSW API guide.
+- Historical requests continue to send their JSON filters.
+- Temporary HTTP 429/500/502/503/504 and network failures are retried up to three times.
+- Persistent server-side HTTP 5xx errors are reported as likely NSW API availability issues.
+- The app provides direct links to the official Air Quality NSW live website, Data Explorer and historical download facility when the observations API is unavailable.
+
+A persistent HTTP 500 can only be resolved by the NSW API service owner; retries and request formatting cannot guarantee availability.

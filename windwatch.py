@@ -433,17 +433,57 @@ def fetch_purpleair_sensor_history(api_key, sensor_index, start_timestamp, end_t
 NSW_AIR_API_BASE = "https://data.airquality.nsw.gov.au/api/Data"
 
 
-def _api_json(url, method="GET", payload=None, timeout=45):
+def _api_json(url, method="GET", payload=None, timeout=45, retries=3):
+    """Call NSW Air Quality API with retry handling.
+
+    The NSW API guide specifies an empty request body for latest observations.
+    Historical queries still require a JSON body containing filters.
+    """
+    import time
+
     headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    if method.upper() == "POST":
-        response = requests.post(url, json=payload or {}, headers=headers, timeout=timeout)
-    else:
-        response = requests.get(url, headers=headers, timeout=timeout)
-    response.raise_for_status()
-    data = response.json()
-    if isinstance(data, dict) and data.get("error"):
-        raise RuntimeError(str(data["error"]))
-    return data
+    last_error = None
+
+    for attempt in range(retries):
+        try:
+            if method.upper() == "POST":
+                # Important: latest observations use a genuinely empty body.
+                # Do not serialise {} as the API's current-data request.
+                if payload is None or payload == {}:
+                    response = requests.post(url, data="", headers=headers, timeout=timeout)
+                else:
+                    response = requests.post(url, json=payload, headers=headers, timeout=timeout)
+            else:
+                response = requests.get(url, headers={"Accept": "application/json"}, timeout=timeout)
+
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, dict) and data.get("error"):
+                raise RuntimeError(str(data["error"]))
+            return data
+
+        except requests.RequestException as exc:
+            last_error = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if attempt < retries - 1 and (status is None or status in (429, 500, 502, 503, 504)):
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            break
+
+    if last_error is not None:
+        status = getattr(getattr(last_error, "response", None), "status_code", None)
+        if status and status >= 500:
+            raise RuntimeError(
+                f"NSW Air Quality service returned HTTP {status} after {retries} attempts. "
+                "This may be a problem at the NSW API service, rather than WindWatch. "
+                "Try again later or use the official NSW Air Quality website."
+            ) from last_error
+        raise RuntimeError(f"Could not connect to NSW Air Quality API: {last_error}") from last_error
+    raise RuntimeError("NSW Air Quality API request failed without returning a response.")
 
 
 def fetch_nsw_air_sites(timeout=45):
