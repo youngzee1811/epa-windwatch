@@ -29,7 +29,7 @@ def load_licence_register(path):
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Licence spreadsheet not found: {path}")
-    raw = pd.read_excel(path)
+    raw = pd.read_excel(path, engine="openpyxl")
     prepared_cols = ["EPL", "Licence Holder", "Premise Name", "Premise Address", "Premises Suburb", "Premises Postcode", "Local Govt Area", "Activities", "Review Due Date", "Issued date"]
     if all(c in raw.columns for c in prepared_cols):
         grouped = raw.copy()
