@@ -384,6 +384,87 @@ def haversine_distances_km(latitude, longitude, sensor_lats, sensor_lons):
 
 
 
+
+def nearby_epl_context(latitude, longitude, premises, radius_km=10.0, max_list=5):
+    """Return nearest EPL context using verified/address coordinates only.
+
+    Approximate suburb proxies are deliberately excluded from regulatory context.
+    """
+    if pd.isna(latitude) or pd.isna(longitude) or premises is None or premises.empty:
+        return {"Nearest EPL": "", "Nearest EPL distance (km)": pd.NA, "Nearby EPLs": ""}
+    frame = premises.copy()
+    frame["lat"] = pd.to_numeric(frame.get("lat"), errors="coerce")
+    frame["lon"] = pd.to_numeric(frame.get("lon"), errors="coerce")
+    if "coordinate_quality" in frame.columns:
+        frame = frame[~frame["coordinate_quality"].astype(str).str.contains("approx", case=False, na=False)]
+    elif "geocode_source" in frame.columns:
+        frame = frame[~frame["geocode_source"].astype(str).str.contains("approximate suburb", case=False, na=False)]
+    frame = frame.dropna(subset=["lat", "lon"])
+    if frame.empty:
+        return {"Nearest EPL": "", "Nearest EPL distance (km)": pd.NA, "Nearby EPLs": ""}
+    distances = haversine_distances_km(float(latitude), float(longitude), frame["lat"], frame["lon"])
+    frame = frame.assign(_distance=distances).sort_values("_distance")
+    nearest = frame.iloc[0]
+    within = frame[frame["_distance"] <= float(radius_km)].head(int(max_list))
+    def label(row):
+        return f"EPL {row.get('epl','')} – {row.get('premises_name','')} ({row['_distance']:.1f} km)"
+    return {
+        "Nearest EPL": label(nearest),
+        "Nearest EPL distance (km)": round(float(nearest["_distance"]), 2),
+        "Nearby EPLs": "; ".join(label(r) for _, r in within.iterrows())
+    }
+
+
+def add_epl_context_to_points(points, premises, radius_km=10.0, latitude_col="latitude", longitude_col="longitude"):
+    """Add nearest and nearby verified EPLs to sensor/station point rows."""
+    if points is None or points.empty:
+        return points.copy() if isinstance(points, pd.DataFrame) else pd.DataFrame()
+    out = points.copy()
+    contexts = [
+        nearby_epl_context(row.get(latitude_col), row.get(longitude_col), premises, radius_km)
+        for _, row in out.iterrows()
+    ]
+    ctx = pd.DataFrame(contexts, index=out.index)
+    for col in ctx.columns:
+        out[col] = ctx[col]
+    return out
+
+
+def add_epl_context_to_nsw_observations(observations, sites, premises, radius_km=10.0):
+    """Attach station coordinates and nearby EPLs to NSW air-quality observations."""
+    if observations is None or observations.empty or sites is None or sites.empty:
+        return observations.copy() if isinstance(observations, pd.DataFrame) else pd.DataFrame()
+    def norm(value):
+        return re.sub(r"[^a-z0-9]", "", str(value).lower())
+    lookup = {norm(c): c for c in sites.columns}
+    def col(candidates):
+        for candidate in candidates:
+            if norm(candidate) in lookup:
+                return lookup[norm(candidate)]
+        return None
+    sid = col(["Site_Id", "SiteId", "Site ID", "SiteCode"])
+    lat = col(["Latitude", "Lat", "Site_Latitude", "SiteLatitude", "Y"])
+    lon = col(["Longitude", "Long", "Lon", "Site_Longitude", "SiteLongitude", "X"])
+    if not (sid and lat and lon):
+        out = observations.copy()
+        out["Nearby EPLs"] = "Station coordinates not supplied by NSW API"
+        out["Nearest EPL"] = ""
+        out["Nearest EPL distance (km)"] = pd.NA
+        return out
+    site_points = sites[[sid, lat, lon]].copy()
+    site_points[lat] = pd.to_numeric(site_points[lat], errors="coerce")
+    site_points[lon] = pd.to_numeric(site_points[lon], errors="coerce")
+    site_points = site_points.dropna(subset=[sid, lat, lon]).drop_duplicates(sid)
+    site_points = add_epl_context_to_points(site_points, premises, radius_km, lat, lon)
+    site_points[sid] = site_points[sid].astype(str)
+    out = observations.copy()
+    obs_id = next((c for c in ["Site ID", "Site_Id", "SiteId", "Site"] if c in out.columns), None)
+    if obs_id is None:
+        return out
+    out[obs_id] = out[obs_id].astype(str)
+    site_points = site_points.rename(columns={sid: obs_id, lat: "Station latitude", lon: "Station longitude"})
+    return out.merge(site_points[[obs_id, "Station latitude", "Station longitude", "Nearest EPL", "Nearest EPL distance (km)", "Nearby EPLs"]], on=obs_id, how="left")
+
 def fetch_purpleair_sensor_history(api_key, sensor_index, start_timestamp, end_timestamp, average=60, timeout=45):
     """Fetch one public PurpleAir sensor's historical PM2.5 observations.
 
@@ -612,3 +693,46 @@ def build_nsw_air_history_request(site_ids, parameters, start_date, end_date):
         "SubCategories": ["Hourly"],
         "Frequency": ["Hourly average"],
     }
+
+
+def add_nsw_air_screening_category(observations):
+    """Use NSW AQC where supplied; fallback only for PM2.5/PM10 when AQC is absent."""
+    if observations is None or observations.empty:
+        return observations.copy() if isinstance(observations, pd.DataFrame) else pd.DataFrame()
+    out = observations.copy()
+    status_col = "Status" if "Status" in out.columns else None
+    if status_col:
+        out["Air quality category"] = out[status_col].fillna("").astype(str).str.strip()
+    else:
+        out["Air quality category"] = ""
+    def category_from_value(value, pollutant, averaging):
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return ""
+        if v < 0:
+            return "Invalid/negative reading"
+        p = str(pollutant).strip().upper().replace(" ", "")
+        avg = str(averaging).lower()
+        is_24h = "24h" in avg or "24-hour" in avg or "24 hour" in avg
+        if p in {"PM2.5", "PM25"}:
+            bounds = (16.75, 25.0, 37.5, 50.1) if is_24h else (25.0, 50.0, 100.0, 300.0)
+        elif p == "PM10":
+            bounds = (33.5, 50.0, 75.0, 100.1) if is_24h else (50.0, 100.0, 200.0, 600.0)
+        else:
+            return ""
+        fair, poor, very_poor, extreme = bounds
+        if v < fair: return "Good"
+        if v < poor: return "Fair"
+        if v < very_poor: return "Poor"
+        if v < extreme: return "Very Poor"
+        return "Extremely Poor"
+    for idx, row in out.iterrows():
+        existing = str(row.get("Air quality category", "")).strip()
+        if existing and existing.lower() not in {"nan", "none"}:
+            continue
+        fallback = category_from_value(row.get("Reading"), row.get("Parameter"), row.get("Averaging period"))
+        if fallback:
+            out.at[idx, "Air quality category"] = fallback
+    out["Air quality category"] = out["Air quality category"].replace({"": "Not categorised"})
+    return out

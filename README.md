@@ -101,3 +101,31 @@ The NSW Air Quality section now prominently links to the official public website
 - The app provides direct links to the official Air Quality NSW live website, Data Explorer and historical download facility when the observations API is unavailable.
 
 A persistent HTTP 500 can only be resolved by the NSW API service owner; retries and request formatting cannot guarantee availability.
+
+
+## v1.7 — Air-quality screening alerts and EPL proximity
+
+### NSW Air Quality Network
+- Displays an alert panel for observations categorised Poor, Very Poor or Extremely Poor by the NSW Air Quality Category (AQC).
+- Uses the category supplied by the NSW API where present.
+- If AQC is absent, applies the published NSW hourly / 24-hour PM2.5 and PM10 category bands as a screening fallback only.
+- Adds station coordinates and nearby EPL context within a user-selected radius (5, 10, 25 or 50 km), where station coordinates are returned by the NSW site endpoint.
+- Proximity is contextual only and does not attribute pollution to any EPL.
+
+### PurpleAir
+- Separates a configurable PM2.5 watch level (default 25 µg/m³) from a Poor-level screening trigger (default 50 µg/m³).
+- Shows live Poor-level alerts for statewide sensors and sensors near a selected EPL.
+- Lists nearby EPLs around each sensor within the selected proximity radius.
+- Historical PM2.5 results flag both watch-level and Poor-level readings.
+- PurpleAir is a low-cost sensor network; values are indicative and not equivalent to NSW reference monitoring or proof of source.
+
+### EPL coordinates
+- Coordinate register contains 821 existing address/site matches and 534 approximate locality proxies (1,355 EPLs total in the supplied workbook).
+- Approximate proxies are generated only where an existing geocoded EPL is available in the same suburb and postcode, using the median of those coordinates.
+- Approximate points are explicitly labelled low confidence and are shown orange on the EPL coverage map.
+- Approximate points are excluded from wind screening by default. An officer can opt in for broad exploratory screening, with a warning.
+- The bulk address-matching workflow now includes approximate points in its upgrade queue so NSW SIX / configured Google address matching can replace a proxy with a better address/road match.
+- The remaining 1,220 EPLs do not have coordinates or a safe same-suburb/postcode proxy in this supplied dataset. They require address matching or manual verification.
+
+### Wind data source note
+- Numerical wind forecasts remain Open-Meteo. BoM regional text forecasts are displayed separately; they are not point-specific EPL forecasts.
