@@ -18,7 +18,7 @@ from windwatch import (load_licence_register, load_bom_public_forecast_text,
                        fetch_nsw_air_sites, fetch_nsw_air_parameters, fetch_nsw_air_observations, normalise_nsw_air_observations, build_nsw_air_history_request)
 
 st.set_page_config(page_title="EPA Environmental Intelligence Hub", page_icon="🌏", layout="wide")
-st.title("🌏 EPA Environmental Intelligence Hub v2.3.4")
+st.title("🌏 EPA Environmental Intelligence Hub v2.2")
 st.caption("Environmental screening dashboard for NSW EPL premises · Wind · Air quality · Odour · Noise")
 ROOT = Path(__file__).parent
 DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
@@ -931,9 +931,9 @@ with st.expander("Important notes and data limitations", expanded=False):
 
 with main_ai_tab:
     st.subheader("Environmental Monitoring AI Assistant")
-    st.caption("Ask questions about Wind Watch, Air Watch and Noise Watch. Answers are based on information currently available in this dashboard.")
+    st.caption("Ask questions about Wind Watch, Air Watch and Noise Watch. Answers use information currently loaded in this dashboard.")
 
-    def _ai_frame_summary(frame, columns=None, max_rows=35):
+    def _ai_frame_summary(frame, columns=None, max_rows=20):
         if not isinstance(frame, pd.DataFrame) or frame.empty:
             return "No data currently loaded in this dashboard section."
         view = frame.copy()
@@ -941,40 +941,74 @@ with main_ai_tab:
             keep = [c for c in columns if c in view.columns]
             if keep:
                 view = view[keep]
-        view = view.head(max_rows)
-        return view.to_csv(index=False)
+        return view.head(max_rows).to_csv(index=False)
 
-    def _build_monitoring_context():
-        chunks = []
-        chunks.append(f"Dashboard generated at: {pd.Timestamp.now(tz='Australia/Sydney').isoformat()}")
-        chunks.append(f"EPL register records: {len(premises)}")
-        if "epl" in premises.columns:
-            located = premises[premises.get("lat").notna() & premises.get("lon").notna()] if "lat" in premises and "lon" in premises else premises.iloc[0:0]
-            chunks.append(f"EPLs with coordinate values: {len(located)}")
-            chunks.append("EPL register sample (first 25):\n" + _ai_frame_summary(premises, ["epl", "premises_name", "full_address", "lga", "activities", "lat", "lon", "coordinate_quality"], 25))
+    def _question_topics(question):
+        q = (question or "").lower()
+        topics = set()
+        wind_terms = ("wind", "gust", "forecast", "weather", "breeze", "direction", "after-hours", "after hours")
+        air_terms = ("air", "pm2.5", "pm10", "particulate", "purpleair", "purple air", "pollution", "dust", "smoke", "h2s", "hydrogen sulphide", "odour", "odor")
+        noise_terms = ("noise", "sound", "decibel", "laeq", "la90", "la1", "acoustic", "port botany", "mayfield")
+        epl_terms = ("epl", "licence", "license", "premises", "nearby", "distance", "site", "location")
+        if any(term in q for term in wind_terms):
+            topics.add("wind")
+        if any(term in q for term in air_terms):
+            topics.add("air")
+        if any(term in q for term in noise_terms):
+            topics.add("noise")
+        if any(term in q for term in epl_terms):
+            topics.add("epl")
+        # General questions about dashboard status should include the three monitoring summaries.
+        if not topics:
+            topics = {"wind", "air", "noise"}
+        return topics
 
-        wind_data = st.session_state.get("wind_alerts", pd.DataFrame())
-        chunks.append("WIND WATCH alerts:\n" + _ai_frame_summary(wind_data, None, 35))
+    def _build_monitoring_context(question):
+        topics = _question_topics(question)
+        chunks = [
+            f"Dashboard generated at: {pd.Timestamp.now(tz='Australia/Sydney').isoformat()}",
+            "This is environmental screening information, not a compliance determination or source attribution."
+        ]
+        if "epl" in topics:
+            chunks.append(f"EPL register records: {len(premises)}")
+            if "epl" in premises.columns:
+                located = premises[premises["lat"].notna() & premises["lon"].notna()] if "lat" in premises and "lon" in premises else premises.iloc[0:0]
+                chunks.append(f"EPLs with coordinate values: {len(located)}")
+                chunks.append("EPL register sample (first 15):\n" + _ai_frame_summary(
+                    premises, ["epl", "premises_name", "full_address", "lga", "activities", "lat", "lon", "coordinate_quality"], 15
+                ))
 
-        pa_data = globals().get("pa_sensors", pd.DataFrame())
-        if isinstance(pa_data, pd.DataFrame) and not pa_data.empty:
-            chunks.append("PURPLEAIR latest sensor data:\n" + _ai_frame_summary(pa_data, ["sensor_index", "name", "latitude", "longitude", "pm2.5_atm", "reported_at", "age_hours", "Nearest EPL distance (km)", "Nearby EPLs"], 40))
-        else:
-            chunks.append("PURPLEAIR: No current sensor dataframe is loaded in this session. The AI must not claim it has checked live PurpleAir data.")
+        if "wind" in topics:
+            wind_data = st.session_state.get("wind_alerts", pd.DataFrame())
+            chunks.append("WIND WATCH alerts:\n" + _ai_frame_summary(wind_data, None, 20))
 
-        nsw_data = globals().get("latest_df", pd.DataFrame())
-        if isinstance(nsw_data, pd.DataFrame) and not nsw_data.empty:
-            chunks.append("NSW AIR QUALITY latest observations:\n" + _ai_frame_summary(nsw_data, ["Monitoring station", "Observation period", "Parameter", "Reading", "Units", "Averaging period", "Air quality category", "Determining pollutant", "Determining pollutant reading", "Determining pollutant units", "PM2.5 (µg/m³)", "PM10 (µg/m³)", "Nearest EPL distance (km)", "Nearby EPLs"], 60))
-        else:
-            chunks.append("NSW AIR QUALITY: No current observations dataframe is loaded in this session. The AI must not claim it has checked live NSW observations.")
+        if "air" in topics:
+            pa_data = globals().get("pa_sensors", pd.DataFrame())
+            if isinstance(pa_data, pd.DataFrame) and not pa_data.empty:
+                chunks.append("PURPLEAIR latest sensor data:\n" + _ai_frame_summary(
+                    pa_data, ["sensor_index", "name", "latitude", "longitude", "pm2.5_atm", "reported_at", "age_hours", "Nearest EPL distance (km)", "Nearby EPLs"], 20
+                ))
+            else:
+                chunks.append("PURPLEAIR: No current sensor dataframe is loaded in this session. Do not claim live PurpleAir data has been checked.")
+            nsw_data = globals().get("latest_df", pd.DataFrame())
+            if isinstance(nsw_data, pd.DataFrame) and not nsw_data.empty:
+                chunks.append("NSW AIR QUALITY latest observations:\n" + _ai_frame_summary(
+                    nsw_data, ["Monitoring station", "Observation period", "Parameter", "Reading", "Units", "Averaging period", "Air quality category", "Determining pollutant", "Determining pollutant reading", "Determining pollutant units", "PM2.5 (µg/m³)", "PM10 (µg/m³)", "Nearest EPL distance (km)", "Nearby EPLs"], 30
+                ))
+            else:
+                chunks.append("NSW AIR QUALITY: No current observations dataframe is loaded in this session. Do not claim live NSW observations have been checked.")
 
-        noise_data = globals().get("attended", pd.DataFrame())
-        if isinstance(noise_data, pd.DataFrame) and not noise_data.empty:
-            chunks.append("NOISE WATCH — published Port Botany attended measurements:\n" + _ai_frame_summary(noise_data, None, 30))
-            chunks.append("Noise source: Hutchison Ports / SICTL January 2026 noise assessment. Measurements are receiver levels and not necessarily attributable to one operator.")
-        else:
-            chunks.append("NOISE WATCH: Published noise report measurements are not currently loaded as a dataframe.")
-        return "\n\n".join(chunks)
+        if "noise" in topics:
+            noise_data = globals().get("attended", pd.DataFrame())
+            if isinstance(noise_data, pd.DataFrame) and not noise_data.empty:
+                chunks.append("NOISE WATCH — published Port Botany attended measurements:\n" + _ai_frame_summary(noise_data, None, 20))
+                chunks.append("Noise source: Hutchison Ports / SICTL January 2026 noise assessment. Receiver levels are not necessarily attributable to one operator.")
+            else:
+                chunks.append("NOISE WATCH: Published noise report measurements are not currently loaded as a dataframe.")
+
+        context = "\n\n".join(chunks)
+        # Safety cap so a large table cannot create an unexpectedly large/slow request.
+        return context[:24000], sorted(topics)
 
     try:
         openai_key = st.secrets.get("OPENAI_API_KEY", "")
@@ -989,25 +1023,6 @@ with main_ai_tab:
         st.caption("Create the API key in the OpenAI API platform. API usage is billed separately from a ChatGPT subscription. Never put the key in app.py or GitHub.")
         st.link_button("Open OpenAI API keys", "https://platform.openai.com/api-keys")
     else:
-        with st.expander("Check AI connection", expanded=False):
-            st.caption("This sends a short test request to the configured OpenAI model. It does not use the monitoring dashboard data.")
-            if st.button("Test OpenAI connection", key="monitor_ai_connection_test_v234"):
-                try:
-                    from openai import OpenAI
-                    test_client = OpenAI(api_key=openai_key, timeout=30.0, max_retries=0)
-                    test_response = test_client.responses.create(
-                        model=ai_model,
-                        input="Reply with exactly: AI connection successful.",
-                        max_output_tokens=30
-                    )
-                    test_text = (getattr(test_response, "output_text", "") or "").strip()
-                    if test_text:
-                        st.success(f"OpenAI connection successful. Model: {ai_model}. Response: {test_text}")
-                    else:
-                        st.warning(f"The API responded but returned no text. Status: {getattr(test_response, 'status', 'unknown')}")
-                except Exception as exc:
-                    st.error(f"OpenAI connection test failed ({type(exc).__name__}): {exc}")
-
         st.markdown("#### Ask a monitoring question")
         if "monitor_ai_messages" not in st.session_state:
             st.session_state["monitor_ai_messages"] = []
@@ -1015,11 +1030,11 @@ with main_ai_tab:
             with st.chat_message(message["role"]):
                 st.markdown(message["content"])
 
-        with st.form("monitor_ai_send_form_v233", clear_on_submit=True):
+        with st.form("monitor_ai_send_form_v235", clear_on_submit=True):
             prompt = st.text_input(
                 "Your question",
-                placeholder="e.g. As an after-hours Sydney Metro officer, what should I be mindful of this week?",
-                key="monitor_ai_prompt_v233"
+                placeholder="e.g. What are the current wind alerts around Sydney?",
+                key="monitor_ai_prompt_v235"
             )
             submitted = st.form_submit_button("Send question", type="primary", use_container_width=True)
 
@@ -1032,36 +1047,46 @@ with main_ai_tab:
                 with st.chat_message("user"):
                     st.markdown(user_prompt)
 
+                import time as _ai_time
+                timings = {}
+                context_chars = 0
+                topics_used = []
+                response_status = "not started"
                 try:
-                    with st.spinner("Contacting the AI assistant…"):
-                        context_text = _build_monitoring_context()
+                    with st.spinner("Preparing relevant monitoring information and contacting the AI…"):
+                        t0 = _ai_time.perf_counter()
+                        context_text, topics_used = _build_monitoring_context(user_prompt)
+                        timings["Prepare relevant data"] = _ai_time.perf_counter() - t0
+                        context_chars = len(context_text)
+
                         system_instructions = (
                             "You are the Environmental Monitoring AI Assistant inside an NSW EPA environmental monitoring screening dashboard. "
-                            "You only assist with Wind Watch, Air Watch and Noise Watch. Answer the officer's question directly and practically. "
-                            "For after-hours questions, identify relevant weather forecasts, elevated air readings, available noise information and "
-                            "data gaps for the actual forecast period available. Do not invent incidents, warnings, rosters, monitoring values or "
-                            "forecast periods. Use only supplied dashboard data for current readings. If a dataset is absent, stale, filtered or "
-                            "unavailable, say so clearly. Distinguish forecasts, live observations and historical report results. Include location, "
-                            "metric, value, units, timestamp and source when supplied. Nearby EPLs are proximity context only and never prove source "
-                            "attribution. PurpleAir is supplementary low-cost sensor information, not regulatory reference monitoring. For NSW air "
-                            "quality, distinguish station category from PM2.5/PM10 concentrations. For noise, preserve receiver location, report period "
-                            "and metric. Do not make compliance determinations. If the question asks 'this week' but only 72-hour wind data is supplied, "
-                            "state that limitation and use the available 72-hour period."
+                            "Assist only with Wind Watch, Air Watch and Noise Watch. Answer directly and practically. "
+                            "Use only supplied dashboard data for current readings. If a dataset is absent, stale, filtered or unavailable, say so. "
+                            "Distinguish forecasts, live observations and historical report results. Include location, metric, value, units, timestamp and source when supplied. "
+                            "Nearby EPLs are proximity context only and never prove source attribution. PurpleAir is supplementary low-cost sensor information, not regulatory reference monitoring. "
+                            "For NSW air quality, distinguish station category from PM2.5/PM10 concentrations. For noise, preserve receiver location, report period and metric. "
+                            "Do not make compliance determinations or invent incidents, warnings, rosters, readings or forecast periods. "
+                            "If only 72-hour wind data is supplied for a question about a week, state that limitation."
                         )
-                        history = st.session_state["monitor_ai_messages"][-8:]
+                        # Keep only the most recent exchanges; the current question is always included.
+                        history = st.session_state["monitor_ai_messages"][-4:]
                         input_messages = [{
                             "role": "system",
-                            "content": system_instructions + "\n\nCURRENT DASHBOARD DATA:\n" + context_text
+                            "content": system_instructions + "\n\nRELEVANT DASHBOARD DATA:\n" + context_text
                         }]
                         input_messages.extend(history)
 
                         from openai import OpenAI
-                        client = OpenAI(api_key=openai_key, timeout=60.0, max_retries=1)
+                        client = OpenAI(api_key=openai_key, timeout=45.0, max_retries=0)
+                        api_start = _ai_time.perf_counter()
                         response = client.responses.create(
                             model=ai_model,
                             input=input_messages,
-                            max_output_tokens=1600
+                            max_output_tokens=1000
                         )
+                        timings["OpenAI response"] = _ai_time.perf_counter() - api_start
+                        response_status = getattr(response, "status", "unknown")
 
                         answer = getattr(response, "output_text", None)
                         if not answer:
@@ -1074,20 +1099,37 @@ with main_ai_tab:
                             answer = "\n".join(part for part in extracted if part).strip()
 
                     if not answer:
-                        status = getattr(response, "status", "unknown")
+                        incomplete = getattr(response, "incomplete_details", None)
                         answer = (
-                            "The API request completed but returned no readable answer text. "
-                            f"Response status: {status}. Please check the configured model and try again."
+                            "The API returned without readable answer text. "
+                            f"Response status: {response_status}. "
+                            f"Additional details: {incomplete or 'not provided'}. "
+                            "Try a shorter question or check the configured model."
                         )
-
                     st.session_state["monitor_ai_messages"].append({"role": "assistant", "content": answer})
                     with st.chat_message("assistant"):
                         st.markdown(answer)
 
+                    timings["Total"] = sum(timings.values())
+                    with st.expander("AI response diagnostics", expanded=False):
+                        st.write(f"Model: `{ai_model}`")
+                        st.write(f"Relevant sections sent: {', '.join(topics_used)}")
+                        st.write(f"Context size: {context_chars:,} characters")
+                        st.write(f"API response status: `{response_status}`")
+                        for label, seconds in timings.items():
+                            st.write(f"{label}: {seconds:.2f} seconds")
+
                 except Exception as exc:
-                    error_message = f"AI request failed ({type(exc).__name__}): {exc}"
-                    st.error(error_message)
-                    st.info("The question was submitted but no answer was generated. Please send a screenshot of this error, without showing your API key.")
+                    timings["Total before error"] = sum(timings.values())
+                    st.error(f"AI request failed ({type(exc).__name__}): {exc}")
+                    with st.expander("AI response diagnostics", expanded=True):
+                        st.write(f"Model: `{ai_model}`")
+                        st.write(f"Relevant sections selected: {', '.join(topics_used) if topics_used else 'not determined'}")
+                        st.write(f"Context size: {context_chars:,} characters")
+                        st.write(f"Response status: `{response_status}`")
+                        for label, seconds in timings.items():
+                            st.write(f"{label}: {seconds:.2f} seconds")
+                    st.info("The question was submitted but no answer was generated. Send a screenshot of this diagnostic if the problem continues. Do not show your API key.")
 
         if st.button("Clear AI conversation", key="clear_monitor_ai"):
             st.session_state["monitor_ai_messages"] = []
