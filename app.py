@@ -13,10 +13,10 @@ from streamlit_autorefresh import st_autorefresh
 from windwatch import (load_licence_register, load_bom_public_forecast_text,
                        geocode_with_fallback, fetch_wind_forecast, fetch_wind_forecasts_batch,
                        send_alert_email, fetch_purpleair_sensors, fetch_purpleair_sensor_history, haversine_distances_km,
-                       fetch_nsw_air_sites, fetch_nsw_air_parameters, fetch_nsw_air_observations, build_nsw_air_history_request)
+                       fetch_nsw_air_sites, fetch_nsw_air_parameters, fetch_nsw_air_observations, normalise_nsw_air_observations, build_nsw_air_history_request)
 
 st.set_page_config(page_title="EPA WindWatch", page_icon="🌬️", layout="wide")
-st.title("🌬️ EPA WindWatch v1.3")
+st.title("🌬️ EPA WindWatch v1.5")
 st.caption("Environmental screening dashboard for NSW EPL premises · Wind · Particulate matter · Odour and air quality")
 ROOT = Path(__file__).parent
 DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
@@ -577,88 +577,106 @@ with main_odour_tab:
 
     with nsw_air_tab:
         st.markdown("#### NSW Air Quality Monitoring Network")
-        st.markdown("Use the official NSW Government air-quality website for the public live map, regional air-quality information and health advice. WindWatch also connects to the NSW Air Quality API for machine-readable hourly observations and historical data.")
-        st.markdown("🌐 **[Open Air Quality NSW](https://www.airquality.nsw.gov.au)** · [Air quality data services](https://www.airquality.nsw.gov.au/air-quality-data-services) · [Official API guide](https://www.airquality.nsw.gov.au/air-quality-data-services/air-quality-api)")
-        st.info("The NSW network provides hourly observations from monitoring stations, including PM₂.₅, PM₁₀, ozone, nitrogen dioxide, sulfur dioxide, carbon monoxide and meteorological measurements. The official website is the best place to view its public map and regional presentation.")
+        st.markdown("🌐 **[Open the official NSW Air Quality website](https://www.airquality.nsw.gov.au)** · [API documentation](https://www.airquality.nsw.gov.au/air-quality-data-services/air-quality-api)")
+        st.caption("WindWatch presents the actual monitoring observations below. Station and parameter reference tables are kept out of the main view.")
+
         @st.cache_data(ttl=60 * 60, show_spinner=False)
         def cached_nsw_air_sites():
             return fetch_nsw_air_sites()
-        @st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
-        def cached_nsw_air_parameters():
-            return fetch_nsw_air_parameters()
+
         @st.cache_data(ttl=30 * 60, show_spinner=False)
         def cached_nsw_air_latest():
-            return fetch_nsw_air_observations(None)
+            return fetch_nsw_air_observations({})
+
         @st.cache_data(ttl=60 * 60, show_spinner=False)
         def cached_nsw_air_history(payload_json):
             import json
             return fetch_nsw_air_observations(json.loads(payload_json))
 
         try:
-            if st.button("Refresh NSW Air Quality data", key="refresh_nsw_air"):
-                cached_nsw_air_sites.clear(); cached_nsw_air_parameters.clear(); cached_nsw_air_latest.clear()
-            sites_df = cached_nsw_air_sites()
-            params_df = cached_nsw_air_parameters()
-            latest_df = cached_nsw_air_latest()
-            if sites_df.empty:
-                st.warning("The NSW API returned no station metadata.")
-            else:
-                st.metric("Monitoring stations in API", f"{len(sites_df):,}")
-                st.caption("Station metadata supplied by the NSW Government API.")
-                st.dataframe(sites_df, use_container_width=True, hide_index=True)
-            if not params_df.empty:
-                st.markdown("**Available pollutant and weather parameters**")
-                st.dataframe(params_df, use_container_width=True, hide_index=True)
-            if not latest_df.empty:
-                st.markdown("#### Latest available observations")
-                st.metric("Observation records returned", f"{len(latest_df):,}")
-                st.dataframe(latest_df, use_container_width=True, hide_index=True)
-                st.download_button("Download latest NSW observations CSV", latest_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_latest.csv", "text/csv")
-            else:
-                st.info("The API returned no current observations. Try refreshing later or use historical search below.")
+            if st.button("Refresh NSW observations", key="refresh_nsw_air"):
+                cached_nsw_air_sites.clear()
+                cached_nsw_air_latest.clear()
 
-            st.markdown("#### Historical NSW air-quality observations")
+            with st.spinner("Loading NSW monitoring observations…"):
+                sites_df = cached_nsw_air_sites()
+                latest_raw = cached_nsw_air_latest()
+            latest_df = normalise_nsw_air_observations(latest_raw, sites_df)
+
+            if latest_df.empty:
+                st.warning("The NSW API did not return any observations. Try again later.")
+            else:
+                st.markdown("#### Latest available monitoring results")
+                # Simple filters, not separate raw metadata tables.
+                filter_cols = st.columns(3)
+                if "Monitoring station" in latest_df.columns:
+                    station_options = sorted(latest_df["Monitoring station"].dropna().astype(str).unique())
+                    chosen_stations = filter_cols[0].multiselect("Monitoring stations", station_options, default=station_options, key="nsw_latest_stations")
+                    if chosen_stations:
+                        latest_df = latest_df[latest_df["Monitoring station"].astype(str).isin(chosen_stations)]
+                if "Parameter" in latest_df.columns:
+                    parameter_options = sorted(latest_df["Parameter"].dropna().astype(str).unique())
+                    chosen_parameters = filter_cols[1].multiselect("Pollutants and measurements", parameter_options, default=[p for p in parameter_options if p.lower() in ["pm2.5", "pm10", "sulphur dioxide", "nitrogen dioxide", "ozone", "carbon monoxide"]], key="nsw_latest_parameters")
+                    if chosen_parameters:
+                        latest_df = latest_df[latest_df["Parameter"].astype(str).isin(chosen_parameters)]
+                if "Status" in latest_df.columns:
+                    status_options = sorted(latest_df["Status"].dropna().astype(str).unique())
+                    chosen_status = filter_cols[2].multiselect("Status", status_options, default=status_options, key="nsw_latest_status")
+                    if chosen_status:
+                        latest_df = latest_df[latest_df["Status"].astype(str).isin(chosen_status)]
+
+                st.metric("Observation records", f"{len(latest_df):,}")
+                st.dataframe(latest_df, use_container_width=True, hide_index=True)
+                st.download_button("Download displayed observations (CSV)", latest_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_observations.csv", "text/csv")
+
+            st.markdown("#### Historical observations")
+            st.caption("Choose a station, pollutant and date range. The results use the same readable table format as the latest observations.")
+            # Reference data is used only to populate compact selectors.
+            params_df = fetch_nsw_air_parameters()
             def find_col(df, candidates):
                 lookup = {str(c).lower().replace("_", "").replace(" ", ""): c for c in df.columns}
                 for candidate in candidates:
                     key = candidate.lower().replace("_", "").replace(" ", "")
-                    if key in lookup: return lookup[key]
+                    if key in lookup:
+                        return lookup[key]
                 return None
             site_id_col = find_col(sites_df, ["Site_Id", "SiteId", "Site ID", "SiteCode"])
             site_name_col = find_col(sites_df, ["Site_Name", "SiteName", "Name"])
-            param_name_col = find_col(params_df, ["ParameterCode", "Parameter", "Parameter_Name", "Name"])
+            param_code_col = find_col(params_df, ["ParameterCode", "Parameter", "Parameter_Name", "Name"])
+            param_desc_col = find_col(params_df, ["ParameterDescription", "Description"])
             if site_id_col and not sites_df.empty:
-                site_frame = sites_df.copy()
-                site_frame[site_id_col] = pd.to_numeric(site_frame[site_id_col], errors="coerce")
-                site_frame = site_frame.dropna(subset=[site_id_col])
-                site_frame["_label"] = site_frame.apply(lambda r: f"{int(r[site_id_col])} — {r[site_name_col] if site_name_col else 'Monitoring station'}", axis=1)
+                site_frame = sites_df.dropna(subset=[site_id_col]).copy()
+                site_frame["_label"] = site_frame.apply(lambda r: f"{r[site_name_col] if site_name_col else 'Station'} ({int(r[site_id_col])})", axis=1)
                 site_labels = dict(zip(site_frame["_label"], site_frame[site_id_col].astype(int)))
-                selected_site_labels = st.multiselect("Select monitoring stations", list(site_labels), default=list(site_labels)[:3], max_selections=10, key="nsw_air_sites_history")
+                selected_site_labels = st.multiselect("Monitoring stations", list(site_labels), default=list(site_labels)[:3], max_selections=10, key="nsw_air_sites_history")
             else:
-                site_labels = {}
-                selected_site_labels = []
-                st.warning("Station identifier fields could not be recognised in the API response. Latest data is still shown above; historical station selection is unavailable until the API schema is reviewed.")
-            if param_name_col and not params_df.empty:
-                param_values = sorted(params_df[param_name_col].dropna().astype(str).unique().tolist())
+                site_labels, selected_site_labels = {}, []
+                st.warning("Station metadata is unavailable, so historical station selection cannot be offered.")
+            if param_code_col and not params_df.empty:
+                param_frame = params_df.copy()
+                param_frame["_label"] = param_frame.apply(lambda r: f"{r[param_desc_col] if param_desc_col else r[param_code_col]} ({r[param_code_col]})", axis=1)
+                param_labels = dict(zip(param_frame["_label"], param_frame[param_code_col].astype(str)))
+                selected_param_labels = st.multiselect("Pollutants / parameters", list(param_labels), default=[x for x in param_labels if any(k in x.lower() for k in ["pm2.5", "pm10", "ozone", "sulphur dioxide"])][:4], max_selections=8, key="nsw_air_parameters_history")
             else:
-                param_values = ["PM2.5", "PM10", "NO2", "SO2", "O3", "CO"]
-            preferred = [x for x in ["PM2.5", "PM10", "NO2", "SO2", "O3", "CO"] if x in param_values]
-            selected_parameters = st.multiselect("Pollutants / parameters", param_values, default=preferred[:2], max_selections=8, key="nsw_air_parameters_history")
+                param_labels, selected_param_labels = {}, []
             hdate1, hdate2 = st.columns(2)
             start_date = hdate1.date_input("Start date", value=pd.Timestamp.now().date() - pd.Timedelta(days=3), key="nsw_air_start")
             end_date = hdate2.date_input("End date", value=pd.Timestamp.now().date() - pd.Timedelta(days=1), key="nsw_air_end")
-            if st.button("Load historical NSW observations", key="load_nsw_air_history", disabled=not (selected_site_labels and selected_parameters and start_date <= end_date)):
+            if st.button("Load historical observations", key="load_nsw_air_history", disabled=not (selected_site_labels and selected_param_labels and start_date <= end_date)):
                 import json
                 site_ids = [site_labels[x] for x in selected_site_labels]
-                payload = build_nsw_air_history_request(site_ids, selected_parameters, start_date.isoformat(), end_date.isoformat())
-                with st.spinner("Requesting historical hourly observations from NSW…"):
-                    hist_df = cached_nsw_air_history(json.dumps(payload, sort_keys=True))
+                parameters = [param_labels[x] for x in selected_param_labels]
+                payload = build_nsw_air_history_request(site_ids, parameters, start_date.isoformat(), end_date.isoformat())
+                with st.spinner("Requesting historical observations…"):
+                    hist_raw = cached_nsw_air_history(json.dumps(payload, sort_keys=True))
+                hist_df = normalise_nsw_air_observations(hist_raw, sites_df)
                 if hist_df.empty:
                     st.info("No historical observations were returned for this selection.")
                 else:
-                    st.metric("Historical observations returned", f"{len(hist_df):,}")
+                    st.metric("Historical records", f"{len(hist_df):,}")
                     st.dataframe(hist_df, use_container_width=True, hide_index=True)
-                    st.download_button("Download historical NSW observations CSV", hist_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_history.csv", "text/csv")
+                    st.download_button("Download historical observations (CSV)", hist_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_history.csv", "text/csv")
+
         except Exception as exc:
             st.error(f"NSW Air Quality API could not be loaded: {exc}")
             st.caption("Check the official API status and retry. The NSW Air Quality API does not require a WindWatch API key.")

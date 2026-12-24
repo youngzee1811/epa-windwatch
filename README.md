@@ -84,6 +84,9 @@ The main WindWatch screen is organised into three top-level tabs:
 The NSW Air Quality section now prominently links to the official public website at https://www.airquality.nsw.gov.au/, as well as the official data services and API guide. The API connection remains the data integration for machine-readable hourly and historical observations; the public website is the official place to view the live map, regional air-quality information and health advice.
 
 
-## v1.4 NSW Air Quality API reliability fix
-
-The latest-observations request now uses the empty POST body shown in the NSW Government's official Python API guide. Historical requests continue to send JSON. API requests retry transient network/server errors up to three times with a short backoff, and return a clearer message if the NSW service continues to return HTTP 5xx.
+## v1.5 NSW air quality presentation
+- Replaces the three raw station/parameter/observation tables with a single filtered observations table.
+- Parses nested Parameter JSON into readable pollutant names, units and averaging periods.
+- Adds station names to each observation where station metadata is available.
+- Presents observation period, reading, units and status; negative readings are flagged for screening exclusion.
+- Keeps compact station and pollutant selectors for historical queries.

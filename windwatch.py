@@ -433,54 +433,17 @@ def fetch_purpleair_sensor_history(api_key, sensor_index, start_timestamp, end_t
 NSW_AIR_API_BASE = "https://data.airquality.nsw.gov.au/api/Data"
 
 
-def _api_json(url, method="GET", payload=None, timeout=60, retries=3):
-    """Call the NSW Air Quality API with retries and documented request formats.
-
-    The NSW API guide's Python example sends an empty body for the latest
-    observations request. Historical requests send a JSON body.
-    """
-    import json
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "EPA-WindWatch/1.4 (NSW air quality data client)",
-    }
-    last_error = None
-    for attempt in range(retries):
-        try:
-            if method.upper() == "POST":
-                if payload is None:
-                    # Current/latest observations: match the official NSW
-                    # Python guide, which posts an empty body (data='').
-                    response = requests.post(url, data="", headers=headers, timeout=timeout)
-                else:
-                    response = requests.post(
-                        url, data=json.dumps(payload), headers=headers, timeout=timeout
-                    )
-            else:
-                response = requests.get(url, headers=headers, timeout=timeout)
-            response.raise_for_status()
-            data = response.json()
-            if isinstance(data, dict) and (data.get("error") or data.get("Message")):
-                raise RuntimeError(str(data.get("error") or data.get("Message")))
-            return data
-        except (requests.RequestException, ValueError, RuntimeError) as exc:
-            last_error = exc
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            # Retry transient server-side errors and network failures. Do not
-            # repeatedly retry client errors such as 400/404.
-            if status is not None and status < 500:
-                break
-            if attempt < retries - 1:
-                time.sleep(1.5 * (attempt + 1))
-    if isinstance(last_error, requests.HTTPError):
-        status = last_error.response.status_code if last_error.response is not None else "unknown"
-        raise RuntimeError(
-            f"NSW Air Quality API returned HTTP {status} after {retries} attempts. "
-            "This may be a temporary NSW API service issue. The official Air Quality NSW "
-            "website remains available as an alternative."
-        ) from last_error
-    raise RuntimeError(f"NSW Air Quality API request failed after {retries} attempts: {last_error}") from last_error
+def _api_json(url, method="GET", payload=None, timeout=45):
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if method.upper() == "POST":
+        response = requests.post(url, json=payload or {}, headers=headers, timeout=timeout)
+    else:
+        response = requests.get(url, headers=headers, timeout=timeout)
+    response.raise_for_status()
+    data = response.json()
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(str(data["error"]))
+    return data
 
 
 def fetch_nsw_air_sites(timeout=45):
@@ -497,7 +460,7 @@ def fetch_nsw_air_parameters(timeout=45):
 
 def fetch_nsw_air_observations(payload=None, timeout=60):
     """Fetch latest hourly observations (empty payload) or a filtered history query."""
-    data = _api_json(f"{NSW_AIR_API_BASE}/get_Observations", method="POST", payload=payload, timeout=timeout)
+    data = _api_json(f"{NSW_AIR_API_BASE}/get_Observations", method="POST", payload=payload or {}, timeout=timeout)
     if isinstance(data, list):
         return pd.DataFrame(data)
     if isinstance(data, dict):
@@ -506,6 +469,97 @@ def fetch_nsw_air_observations(payload=None, timeout=60):
             return pd.DataFrame(rows)
     return pd.DataFrame()
 
+
+
+def normalise_nsw_air_observations(observations, sites=None):
+    """Convert NSW Air API observations to a compact officer-friendly table."""
+    if observations is None or observations.empty:
+        return pd.DataFrame()
+    df = observations.copy()
+
+    def key(value):
+        return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+    def find_column(frame, candidates):
+        lookup = {key(c): c for c in frame.columns}
+        for candidate in candidates:
+            if key(candidate) in lookup:
+                return lookup[key(candidate)]
+        return None
+
+    # API returns Parameter metadata as a JSON object in some responses.
+    parameter_col = find_column(df, ["Parameter", "ParameterDetails", "ParameterDescription"])
+    if parameter_col:
+        def parse_parameter(value):
+            if isinstance(value, dict):
+                return value
+            if isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                    return parsed if isinstance(parsed, dict) else {}
+                except Exception:
+                    return {}
+            return {}
+        meta = df[parameter_col].apply(parse_parameter)
+        for field, candidates in {
+            "Parameter": ["ParameterDescription", "ParameterCode"],
+            "Units": ["Units", "UnitsDescription"],
+            "Averaging period": ["Frequency"],
+            "Category": ["Category"],
+        }.items():
+            parsed_values = meta.apply(lambda obj: next((obj.get(c) for c in candidates if obj.get(c) not in (None, "")), None))
+            if field == "Parameter" or field not in df.columns:
+                df[field] = parsed_values
+        if parameter_col != "Parameter":
+            df = df.drop(columns=[parameter_col], errors="ignore")
+
+    # Friendly aliases for common API field names.
+    aliases = {
+        "Site ID": ["Site_Id", "SiteId", "Site ID", "Site"],
+        "Date": ["Date", "ObservationDate"],
+        "Hour": ["Hour", "HourOfDay"],
+        "Time period": ["HourDescription", "Hour_Description", "Period", "TimePeriod"],
+        "Reading": ["Value", "ObservationValue", "Result"],
+        "Status": ["AQC", "AirQualityCategory", "CategoryDescription"],
+        "Parameter": ["ParameterDescription", "ParameterCode", "Parameter"],
+        "Units": ["Units", "UnitsDescription"],
+    }
+    for target, candidates in aliases.items():
+        if target not in df.columns:
+            source = find_column(df, candidates)
+            if source:
+                df[target] = df[source]
+
+    # Add station names to observations; no separate raw metadata table is needed.
+    if sites is not None and not sites.empty and "Site ID" in df.columns:
+        site_id_col = find_column(sites, ["Site_Id", "SiteId", "Site ID", "SiteCode"])
+        site_name_col = find_column(sites, ["Site_Name", "SiteName", "Name"])
+        if site_id_col and site_name_col:
+            lookup = sites[[site_id_col, site_name_col]].dropna().drop_duplicates()
+            lookup[site_id_col] = lookup[site_id_col].astype(str)
+            df["Site ID"] = df["Site ID"].astype(str)
+            df = df.merge(lookup, how="left", left_on="Site ID", right_on=site_id_col)
+            df["Monitoring station"] = df[site_name_col]
+            df = df.drop(columns=[site_id_col, site_name_col], errors="ignore")
+
+    # Construct one readable timestamp where possible.
+    if "Date" in df.columns:
+        date_text = pd.to_datetime(df["Date"], errors="coerce")
+        if "Time period" in df.columns:
+            df["Observation period"] = df["Date"].astype(str) + " · " + df["Time period"].fillna("").astype(str)
+        elif "Hour" in df.columns:
+            df["Observation period"] = df["Date"].astype(str) + " · hour " + df["Hour"].astype(str)
+
+    if "Reading" in df.columns:
+        df["Reading"] = pd.to_numeric(df["Reading"], errors="coerce")
+        df.loc[df["Reading"] < 0, "Data note"] = "Negative instrument value — exclude from screening"
+    if "Status" in df.columns:
+        df["Status"] = df["Status"].fillna("").astype(str).str.strip()
+
+    preferred = ["Monitoring station", "Site ID", "Observation period", "Parameter", "Reading", "Units", "Averaging period", "Status", "Data note"]
+    keep = [c for c in preferred if c in df.columns]
+    # Keep a small number of useful date/time fields if present.
+    return df[keep].copy() if keep else df
 
 def build_nsw_air_history_request(site_ids, parameters, start_date, end_date):
     """Build the documented hourly-average history request for NSW Air Quality API."""
