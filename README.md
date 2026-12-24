@@ -63,3 +63,13 @@ If the app uses Google Geocoding or SMTP, configure secrets in Streamlit Cloud's
 - PM2.5 is not synonymous with dust. Readings may reflect smoke, combustion particles, secondary aerosol, dust or other sources. Do not attribute a reading to an EPL without further investigation and corroborating evidence.
 - Live alerts refresh when the app is open and automatic refresh is enabled; Streamlit Community Cloud sleep/restart behaviour means this is not a guaranteed 24/7 monitoring service. No new PurpleAir email alert workflow is included in this release.
 - Historical API requests are per sensor and may incur additional API points. Check the PurpleAir account's current points balance and API terms before broad or frequent use.
+
+
+## v1.2 NSW odour and air-quality intelligence
+- Adds an EPA hydrogen sulphide (H₂S) monitoring panel with links and in-app views of publicly available EPA investigation pages and their historical/current charts where published. Includes Forbes–Daroobalgie, Revesby/Condell Park, Sydney Olympic Park, Tumut–Bellettes Landfill and Minchinbury.
+- H₂S source pages are linked/embedded, not automatically harvested into WindWatch numerical datasets. The EPA does not document a general public API for these investigation charts. Forbes is an active investigation with monitor charts published by the EPA; some other programs have ended and provide historical charts or data on request. Check the source page for latest status.
+- Adds the NSW Air Quality Monitoring Network API: station metadata, parameter descriptions, latest available hourly observations, historical hourly queries by station/parameter/date range, and CSV export.
+- NSW Air Quality API does not require a WindWatch API key. API observations are hourly; historical records are available through the documented observations endpoint.
+- NSW network measures conventional air pollutants and meteorology, including PM2.5, PM10, NO₂, SO₂, O₃, CO and weather variables. It is not a general odour or H₂S monitoring network.
+- H₂S is one odour-related gas and does not represent all odours. Neither H₂S detections nor general air-quality observations independently identify an emission source or establish a licence breach. Consider wind, monitor location, background conditions, complaints, field observations and other evidence.
+- Data sources: NSW Air Quality API (Creative Commons Attribution; attribute NSW Government) and EPA investigation pages. Verify current source availability and agency approval before operational use.

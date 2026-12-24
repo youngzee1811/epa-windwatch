@@ -428,3 +428,56 @@ def fetch_purpleair_sensor_history(api_key, sensor_index, start_timestamp, end_t
     history = history.dropna(subset=["time_stamp"]).copy()
     history["datetime_utc"] = pd.to_datetime(history["time_stamp"], unit="s", utc=True, errors="coerce")
     return history.dropna(subset=["datetime_utc"]).sort_values("datetime_utc").reset_index(drop=True)
+
+# NSW Air Quality API helpers -------------------------------------------------
+NSW_AIR_API_BASE = "https://data.airquality.nsw.gov.au/api/Data"
+
+
+def _api_json(url, method="GET", payload=None, timeout=45):
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    if method.upper() == "POST":
+        response = requests.post(url, json=payload or {}, headers=headers, timeout=timeout)
+    else:
+        response = requests.get(url, headers=headers, timeout=timeout)
+    response.raise_for_status()
+    data = response.json()
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(str(data["error"]))
+    return data
+
+
+def fetch_nsw_air_sites(timeout=45):
+    """Return NSW Air Quality Network station metadata."""
+    data = _api_json(f"{NSW_AIR_API_BASE}/get_SiteDetails", timeout=timeout)
+    return pd.DataFrame(data if isinstance(data, list) else data.get("Sites", data.get("data", [])))
+
+
+def fetch_nsw_air_parameters(timeout=45):
+    """Return pollutant and meteorological parameter metadata."""
+    data = _api_json(f"{NSW_AIR_API_BASE}/get_ParameterDetails", timeout=timeout)
+    return pd.DataFrame(data if isinstance(data, list) else data.get("Parameters", data.get("data", [])))
+
+
+def fetch_nsw_air_observations(payload=None, timeout=60):
+    """Fetch latest hourly observations (empty payload) or a filtered history query."""
+    data = _api_json(f"{NSW_AIR_API_BASE}/get_Observations", method="POST", payload=payload or {}, timeout=timeout)
+    if isinstance(data, list):
+        return pd.DataFrame(data)
+    if isinstance(data, dict):
+        rows = data.get("Values", data.get("Observations", data.get("Data", data.get("data", []))))
+        if isinstance(rows, list):
+            return pd.DataFrame(rows)
+    return pd.DataFrame()
+
+
+def build_nsw_air_history_request(site_ids, parameters, start_date, end_date):
+    """Build the documented hourly-average history request for NSW Air Quality API."""
+    return {
+        "Parameters": list(parameters),
+        "Sites": [int(x) for x in site_ids],
+        "StartDate": str(start_date),
+        "EndDate": str(end_date),
+        "Categories": ["Averages"],
+        "SubCategories": ["Hourly"],
+        "Frequency": ["Hourly average"],
+    }

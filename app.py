@@ -12,10 +12,11 @@ from streamlit_autorefresh import st_autorefresh
 
 from windwatch import (load_licence_register, load_bom_public_forecast_text,
                        geocode_with_fallback, fetch_wind_forecast, fetch_wind_forecasts_batch,
-                       send_alert_email, fetch_purpleair_sensors, fetch_purpleair_sensor_history, haversine_distances_km)
+                       send_alert_email, fetch_purpleair_sensors, fetch_purpleair_sensor_history, haversine_distances_km,
+                       fetch_nsw_air_sites, fetch_nsw_air_parameters, fetch_nsw_air_observations, build_nsw_air_history_request)
 
 st.set_page_config(page_title="EPA WindWatch", page_icon="🌬️", layout="wide")
-st.title("🌬️ EPA WindWatch v1.1")
+st.title("🌬️ EPA WindWatch v1.2")
 st.caption("Automated early-warning screening for forecast windy conditions at NSW EPL premises")
 ROOT = Path(__file__).parent
 DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
@@ -543,6 +544,118 @@ else:
                 st.error(f"Could not retrieve nearby PurpleAir sensors: {exc}")
 
 
+
+st.divider()
+st.subheader("Odour and NSW air-quality intelligence")
+st.caption("Combines publicly published EPA hydrogen sulphide monitoring information with the NSW Air Quality Monitoring Network API. H₂S source pages may provide historical charts but do not currently expose a documented public data API; the NSW Air Quality API provides machine-readable hourly pollutant and meteorological observations.")
+
+h2s_tab, nsw_air_tab = st.tabs(["EPA hydrogen sulphide (H₂S)", "NSW Air Quality API"])
+with h2s_tab:
+    st.markdown("#### Public EPA H₂S monitoring investigations")
+    st.info("The EPA publishes interactive historical H₂S charts for selected investigations. These pages are linked below. They are not a live statewide H₂S network, and the EPA pages do not document a machine-readable feed for WindWatch to automatically ingest. The chart data should not be interpreted as live if the monitoring program has ended.")
+    h2s_sources = [
+        ("Revesby and Condell Park", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates/greater-sydney/revesby-and-condell-park-odours", "Five community H₂S monitors; sampling every 10 minutes. Program discontinued October 2026; historical charts remain available."),
+        ("Forbes – Daroobalgie", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates/central-west-far-west-and-orana/forbes-odours", "Five community H₂S monitors; installed October 2026. EPA reports current investigation and publishes monitor charts; readings are sampled every 10 minutes."),
+        ("Sydney Olympic Park", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates/greater-sydney/sydney-olympic-park-odours", "Five community H₂S monitors operated November/December 2025 to June 2026; historical charts remain available."),
+        ("Tumut – Bellettes Landfill", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates-on-issues/Odour-investigations/Tumut-odours", "H₂S monitors around the landfill; EPA says readings are published on the investigation page and updated twice weekly. Historical data can also be requested."),
+        ("Minchinbury", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates-on-issues/Odour-investigations/Minchinbury-odours", "Historical H₂S monitoring; temporary monitors were decommissioned in November 2023. Historical data can be requested from the EPA."),
+        
+    ]
+    for title, url, description in h2s_sources:
+        st.markdown(f"**[{title}]({url})**  \n{description}")
+    h2s_choice = st.selectbox("View an EPA H₂S monitoring source", [x[0] for x in h2s_sources], key="h2s_source_view")
+    selected_h2s = next(x for x in h2s_sources if x[0] == h2s_choice)
+    with st.expander("Open source page and historical charts inside WindWatch", expanded=False):
+        import streamlit.components.v1 as components
+        components.iframe(selected_h2s[1], height=720, scrolling=True)
+    st.warning("H₂S is one odour-related gas, not a measure of all odours. Its presence does not identify a source or establish a licence breach. These EPA charts are displayed from the source website; WindWatch does not yet ingest their underlying numerical chart series because the EPA pages do not document a public data API.")
+
+with nsw_air_tab:
+    st.markdown("#### NSW Air Quality Monitoring Network")
+    st.markdown("The NSW API provides hourly observations, station coordinates and pollutant/meteorological parameter descriptions. Data is updated hourly; historical observations can also be requested. [Official API documentation](https://www.airquality.nsw.gov.au/air-quality-data-services/air-quality-api) · [API explorer](https://data.airquality.nsw.gov.au/docs/index.html)")
+    @st.cache_data(ttl=60 * 60, show_spinner=False)
+    def cached_nsw_air_sites():
+        return fetch_nsw_air_sites()
+    @st.cache_data(ttl=24 * 60 * 60, show_spinner=False)
+    def cached_nsw_air_parameters():
+        return fetch_nsw_air_parameters()
+    @st.cache_data(ttl=30 * 60, show_spinner=False)
+    def cached_nsw_air_latest():
+        return fetch_nsw_air_observations({})
+    @st.cache_data(ttl=60 * 60, show_spinner=False)
+    def cached_nsw_air_history(payload_json):
+        import json
+        return fetch_nsw_air_observations(json.loads(payload_json))
+
+    try:
+        if st.button("Refresh NSW Air Quality data", key="refresh_nsw_air"):
+            cached_nsw_air_sites.clear(); cached_nsw_air_parameters.clear(); cached_nsw_air_latest.clear()
+        sites_df = cached_nsw_air_sites()
+        params_df = cached_nsw_air_parameters()
+        latest_df = cached_nsw_air_latest()
+        if sites_df.empty:
+            st.warning("The NSW API returned no station metadata.")
+        else:
+            st.metric("Monitoring stations in API", f"{len(sites_df):,}")
+            st.caption("Station metadata supplied by the NSW Government API.")
+            st.dataframe(sites_df, use_container_width=True, hide_index=True)
+        if not params_df.empty:
+            st.markdown("**Available pollutant and weather parameters**")
+            st.dataframe(params_df, use_container_width=True, hide_index=True)
+        if not latest_df.empty:
+            st.markdown("#### Latest available observations")
+            st.metric("Observation records returned", f"{len(latest_df):,}")
+            st.dataframe(latest_df, use_container_width=True, hide_index=True)
+            st.download_button("Download latest NSW observations CSV", latest_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_latest.csv", "text/csv")
+        else:
+            st.info("The API returned no current observations. Try refreshing later or use historical search below.")
+
+        st.markdown("#### Historical NSW air-quality observations")
+        def find_col(df, candidates):
+            lookup = {str(c).lower().replace("_", "").replace(" ", ""): c for c in df.columns}
+            for candidate in candidates:
+                key = candidate.lower().replace("_", "").replace(" ", "")
+                if key in lookup: return lookup[key]
+            return None
+        site_id_col = find_col(sites_df, ["Site_Id", "SiteId", "Site ID", "SiteCode"])
+        site_name_col = find_col(sites_df, ["Site_Name", "SiteName", "Name"])
+        param_name_col = find_col(params_df, ["ParameterCode", "Parameter", "Parameter_Name", "Name"])
+        if site_id_col and not sites_df.empty:
+            site_frame = sites_df.copy()
+            site_frame[site_id_col] = pd.to_numeric(site_frame[site_id_col], errors="coerce")
+            site_frame = site_frame.dropna(subset=[site_id_col])
+            site_frame["_label"] = site_frame.apply(lambda r: f"{int(r[site_id_col])} — {r[site_name_col] if site_name_col else 'Monitoring station'}", axis=1)
+            site_labels = dict(zip(site_frame["_label"], site_frame[site_id_col].astype(int)))
+            selected_site_labels = st.multiselect("Select monitoring stations", list(site_labels), default=list(site_labels)[:3], max_selections=10, key="nsw_air_sites_history")
+        else:
+            site_labels = {}
+            selected_site_labels = []
+            st.warning("Station identifier fields could not be recognised in the API response. Latest data is still shown above; historical station selection is unavailable until the API schema is reviewed.")
+        if param_name_col and not params_df.empty:
+            param_values = sorted(params_df[param_name_col].dropna().astype(str).unique().tolist())
+        else:
+            param_values = ["PM2.5", "PM10", "NO2", "SO2", "O3", "CO"]
+        preferred = [x for x in ["PM2.5", "PM10", "NO2", "SO2", "O3", "CO"] if x in param_values]
+        selected_parameters = st.multiselect("Pollutants / parameters", param_values, default=preferred[:2], max_selections=8, key="nsw_air_parameters_history")
+        hdate1, hdate2 = st.columns(2)
+        start_date = hdate1.date_input("Start date", value=pd.Timestamp.now().date() - pd.Timedelta(days=3), key="nsw_air_start")
+        end_date = hdate2.date_input("End date", value=pd.Timestamp.now().date() - pd.Timedelta(days=1), key="nsw_air_end")
+        if st.button("Load historical NSW observations", key="load_nsw_air_history", disabled=not (selected_site_labels and selected_parameters and start_date <= end_date)):
+            import json
+            site_ids = [site_labels[x] for x in selected_site_labels]
+            payload = build_nsw_air_history_request(site_ids, selected_parameters, start_date.isoformat(), end_date.isoformat())
+            with st.spinner("Requesting historical hourly observations from NSW…"):
+                hist_df = cached_nsw_air_history(json.dumps(payload, sort_keys=True))
+            if hist_df.empty:
+                st.info("No historical observations were returned for this selection.")
+            else:
+                st.metric("Historical observations returned", f"{len(hist_df):,}")
+                st.dataframe(hist_df, use_container_width=True, hide_index=True)
+                st.download_button("Download historical NSW observations CSV", hist_df.to_csv(index=False).encode("utf-8"), "windwatch_nsw_air_history.csv", "text/csv")
+    except Exception as exc:
+        st.error(f"NSW Air Quality API could not be loaded: {exc}")
+        st.caption("Check the official API status and retry. The NSW Air Quality API does not require a WindWatch API key.")
+
 st.subheader("Important notes")
 st.markdown("""
 - Numerical wind forecasts come from Open-Meteo, not directly from BoM. BoM regional text forecasts are separate.
@@ -553,6 +666,7 @@ st.markdown("""
 - Coordinates may represent an address point rather than the actual industrial site boundary. Review low-confidence and manually placed coordinates.
 - Forecast grid values are indicative, not on-site measurements. Alerts do not establish environmental harm or a licence breach.
 - Only premises with saved coordinates are checked. Current in-force licence status is not independently verified; no delicensed list is used.
+- v1.2 includes NSW Air Quality Network API observations and public EPA H₂S source links. NSW Air Quality API observations are hourly; EPA H₂S charts are linked source material and are not yet automatically ingested.
 - v0.9 batches up to 50 unique coordinate pairs per Open-Meteo request, limits concurrency to four batch requests, and retries transient failures up to three times with backoff. A failed location is shown as unknown, never as an all-clear.
 - Successful forecast batches are cached by Streamlit for 20 minutes while the app process remains available; a restart or cache expiry may cause requests to be made again.
 """)
