@@ -124,3 +124,10 @@ Replaces the chat-input control with an explicit question field and Send questio
 ## v2.3.2 — AI Assistant no-response fix
 
 Replaces the chat_input widget with a form and explicit Send question button, wraps context preparation and API invocation in error handling, adds a 60-second timeout and response-text fallback extraction, and displays a visible message if the API returns no readable text. This is intended to address cases where a submitted question disappears without a visible answer.
+
+
+## v2.3.3 — verified AI submission fix
+
+The previous v2.3.2 ZIP was found to still contain the original `st.chat_input` implementation, despite the earlier fix note. This release replaces that block with a Streamlit form and explicit Send question button. It persists the question, builds the monitoring context inside error handling, calls the Responses API, extracts returned output text, displays the answer, and surfaces exceptions visibly. The archive was checked to confirm the old chat_input block is absent and the new form block is present.
+
+The default model remains `gpt-6.3-astra`; it can be overridden with `OPENAI_MODEL` in Streamlit Secrets. Official OpenAI API documentation currently lists this model for the Responses API.

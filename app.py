@@ -996,46 +996,79 @@ with main_ai_tab:
             with st.chat_message(message["role"]):
                 st.markdown(message["content"])
 
-        prompt = st.chat_input("Ask about wind, air quality, noise or nearby EPLs…", key="monitor_ai_chat")
-        if prompt:
-            st.session_state["monitor_ai_messages"].append({"role": "user", "content": prompt})
-            with st.chat_message("user"):
-                st.markdown(prompt)
-
-            context_text = _build_monitoring_context()
-            system_instructions = (
-                "You are the Environmental Monitoring AI Assistant inside an NSW EPA internal screening dashboard. "
-                "You only assist with Wind Watch, Air Watch and Noise Watch. Do not act as a general licensing assistant. "
-                "Use only the supplied dashboard context for claims about current readings. If a dataset is absent, stale, filtered, "
-                "or unavailable, say so clearly and do not pretend to have checked it. Distinguish measured readings, forecasts, modelled "
-                "information and historical report results. Always include station/location, pollutant or noise metric, value, units, "
-                "observation/report time and available source context. If nearest EPL information is supplied, describe it as proximity "
-                "context only; never attribute pollution or noise to an EPL based only on distance or wind direction. "
-                "For NSW air quality, distinguish station-level Air Quality Category from individual PM2.5/PM10 concentrations and identify "
-                "the determining pollutant if supplied. For PurpleAir, describe it as supplementary low-cost sensor information, not a "
-                "regulatory reference measurement. For wind, distinguish forecast from observation. For noise, preserve report period, "
-                "receiver location and metric; do not compare incompatible LAeq/LA90/LAmax values. Do not make compliance determinations. "
-                "State the dashboard data timestamp and end with a short note on data limitations."
+        with st.form("monitor_ai_send_form_v233", clear_on_submit=True):
+            prompt = st.text_input(
+                "Your question",
+                placeholder="e.g. As an after-hours Sydney Metro officer, what should I be mindful of this week?",
+                key="monitor_ai_prompt_v233"
             )
-            history = st.session_state["monitor_ai_messages"][-8:]
-            input_messages = [{"role": "system", "content": system_instructions + "\n\nCURRENT DASHBOARD DATA:\n" + context_text}]
-            input_messages.extend(history)
-            try:
-                from openai import OpenAI
-                client = OpenAI(api_key=openai_key)
-                with st.chat_message("assistant"):
-                    with st.spinner("Reviewing the available monitoring information…"):
+            submitted = st.form_submit_button("Send question", type="primary", use_container_width=True)
+
+        if submitted:
+            user_prompt = (prompt or "").strip()
+            if not user_prompt:
+                st.warning("Please enter a question before selecting Send question.")
+            else:
+                st.session_state["monitor_ai_messages"].append({"role": "user", "content": user_prompt})
+                with st.chat_message("user"):
+                    st.markdown(user_prompt)
+
+                try:
+                    with st.spinner("Contacting the AI assistant…"):
+                        context_text = _build_monitoring_context()
+                        system_instructions = (
+                            "You are the Environmental Monitoring AI Assistant inside an NSW EPA environmental monitoring screening dashboard. "
+                            "You only assist with Wind Watch, Air Watch and Noise Watch. Answer the officer's question directly and practically. "
+                            "For after-hours questions, identify relevant weather forecasts, elevated air readings, available noise information and "
+                            "data gaps for the actual forecast period available. Do not invent incidents, warnings, rosters, monitoring values or "
+                            "forecast periods. Use only supplied dashboard data for current readings. If a dataset is absent, stale, filtered or "
+                            "unavailable, say so clearly. Distinguish forecasts, live observations and historical report results. Include location, "
+                            "metric, value, units, timestamp and source when supplied. Nearby EPLs are proximity context only and never prove source "
+                            "attribution. PurpleAir is supplementary low-cost sensor information, not regulatory reference monitoring. For NSW air "
+                            "quality, distinguish station category from PM2.5/PM10 concentrations. For noise, preserve receiver location, report period "
+                            "and metric. Do not make compliance determinations. If the question asks 'this week' but only 72-hour wind data is supplied, "
+                            "state that limitation and use the available 72-hour period."
+                        )
+                        history = st.session_state["monitor_ai_messages"][-8:]
+                        input_messages = [{
+                            "role": "system",
+                            "content": system_instructions + "\n\nCURRENT DASHBOARD DATA:\n" + context_text
+                        }]
+                        input_messages.extend(history)
+
+                        from openai import OpenAI
+                        client = OpenAI(api_key=openai_key, timeout=60.0, max_retries=1)
                         response = client.responses.create(
                             model=ai_model,
                             input=input_messages,
-                            max_output_tokens=1200
+                            max_output_tokens=1600
                         )
-                        answer = response.output_text
-                    st.markdown(answer)
-                st.session_state["monitor_ai_messages"].append({"role": "assistant", "content": answer})
-            except Exception as exc:
-                st.error(f"The AI request failed: {exc}")
-                st.caption("Check that the API key is valid, API billing is enabled and the selected model is available to your API project.")
+
+                        answer = getattr(response, "output_text", None)
+                        if not answer:
+                            extracted = []
+                            for item in (getattr(response, "output", None) or []):
+                                if getattr(item, "type", "") == "message":
+                                    for content in (getattr(item, "content", None) or []):
+                                        if getattr(content, "type", "") == "output_text":
+                                            extracted.append(getattr(content, "text", ""))
+                            answer = "\n".join(part for part in extracted if part).strip()
+
+                    if not answer:
+                        status = getattr(response, "status", "unknown")
+                        answer = (
+                            "The API request completed but returned no readable answer text. "
+                            f"Response status: {status}. Please check the configured model and try again."
+                        )
+
+                    st.session_state["monitor_ai_messages"].append({"role": "assistant", "content": answer})
+                    with st.chat_message("assistant"):
+                        st.markdown(answer)
+
+                except Exception as exc:
+                    error_message = f"AI request failed ({type(exc).__name__}): {exc}"
+                    st.error(error_message)
+                    st.info("The question was submitted but no answer was generated. Please send a screenshot of this error, without showing your API key.")
 
         if st.button("Clear AI conversation", key="clear_monitor_ai"):
             st.session_state["monitor_ai_messages"] = []
