@@ -433,17 +433,54 @@ def fetch_purpleair_sensor_history(api_key, sensor_index, start_timestamp, end_t
 NSW_AIR_API_BASE = "https://data.airquality.nsw.gov.au/api/Data"
 
 
-def _api_json(url, method="GET", payload=None, timeout=45):
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    if method.upper() == "POST":
-        response = requests.post(url, json=payload or {}, headers=headers, timeout=timeout)
-    else:
-        response = requests.get(url, headers=headers, timeout=timeout)
-    response.raise_for_status()
-    data = response.json()
-    if isinstance(data, dict) and data.get("error"):
-        raise RuntimeError(str(data["error"]))
-    return data
+def _api_json(url, method="GET", payload=None, timeout=60, retries=3):
+    """Call the NSW Air Quality API with retries and documented request formats.
+
+    The NSW API guide's Python example sends an empty body for the latest
+    observations request. Historical requests send a JSON body.
+    """
+    import json
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "EPA-WindWatch/1.4 (NSW air quality data client)",
+    }
+    last_error = None
+    for attempt in range(retries):
+        try:
+            if method.upper() == "POST":
+                if payload is None:
+                    # Current/latest observations: match the official NSW
+                    # Python guide, which posts an empty body (data='').
+                    response = requests.post(url, data="", headers=headers, timeout=timeout)
+                else:
+                    response = requests.post(
+                        url, data=json.dumps(payload), headers=headers, timeout=timeout
+                    )
+            else:
+                response = requests.get(url, headers=headers, timeout=timeout)
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, dict) and (data.get("error") or data.get("Message")):
+                raise RuntimeError(str(data.get("error") or data.get("Message")))
+            return data
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            last_error = exc
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            # Retry transient server-side errors and network failures. Do not
+            # repeatedly retry client errors such as 400/404.
+            if status is not None and status < 500:
+                break
+            if attempt < retries - 1:
+                time.sleep(1.5 * (attempt + 1))
+    if isinstance(last_error, requests.HTTPError):
+        status = last_error.response.status_code if last_error.response is not None else "unknown"
+        raise RuntimeError(
+            f"NSW Air Quality API returned HTTP {status} after {retries} attempts. "
+            "This may be a temporary NSW API service issue. The official Air Quality NSW "
+            "website remains available as an alternative."
+        ) from last_error
+    raise RuntimeError(f"NSW Air Quality API request failed after {retries} attempts: {last_error}") from last_error
 
 
 def fetch_nsw_air_sites(timeout=45):
@@ -460,7 +497,7 @@ def fetch_nsw_air_parameters(timeout=45):
 
 def fetch_nsw_air_observations(payload=None, timeout=60):
     """Fetch latest hourly observations (empty payload) or a filtered history query."""
-    data = _api_json(f"{NSW_AIR_API_BASE}/get_Observations", method="POST", payload=payload or {}, timeout=timeout)
+    data = _api_json(f"{NSW_AIR_API_BASE}/get_Observations", method="POST", payload=payload, timeout=timeout)
     if isinstance(data, list):
         return pd.DataFrame(data)
     if isinstance(data, dict):

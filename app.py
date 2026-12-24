@@ -588,7 +588,7 @@ with main_odour_tab:
             return fetch_nsw_air_parameters()
         @st.cache_data(ttl=30 * 60, show_spinner=False)
         def cached_nsw_air_latest():
-            return fetch_nsw_air_observations({})
+            return fetch_nsw_air_observations(None)
         @st.cache_data(ttl=60 * 60, show_spinner=False)
         def cached_nsw_air_history(payload_json):
             import json
