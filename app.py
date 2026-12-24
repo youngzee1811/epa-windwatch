@@ -18,7 +18,7 @@ from windwatch import (load_licence_register, load_bom_public_forecast_text,
                        fetch_nsw_air_sites, fetch_nsw_air_parameters, fetch_nsw_air_observations, normalise_nsw_air_observations, build_nsw_air_history_request)
 
 st.set_page_config(page_title="EPA Environmental Intelligence Hub", page_icon="🌏", layout="wide")
-st.title("🌏 EPA Environmental Intelligence Hub v2.1")
+st.title("🌏 EPA Environmental Intelligence Hub v2.2")
 st.caption("Environmental screening dashboard for NSW EPL premises · Wind · Air quality · Odour · Noise")
 ROOT = Path(__file__).parent
 DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
@@ -606,174 +606,146 @@ with main_air_tab:
 
 
 
+
 with main_noise_tab:
     st.subheader("Noise Watch")
-    st.caption("Public aircraft-noise monitoring, monitor locations and EPL proximity context, with a separate option to review site-specific logger files.")
+    st.caption("NSW industrial, port and transport noise monitoring reports. This page displays published measurements and monitoring findings where source documents are available.")
 
-    # Public Airservices monitor network locations around Western Sydney.
-    wsi_monitor_areas = [
-        "Megalong Valley", "Katoomba", "Linden", "Warrimoo", "Blaxland",
-        "Penrith", "Claremont Meadows", "Eastern Creek", "Twin Creeks",
-        "Wallacia", "Warragamba", "Greendale", "Oakdale"
-    ]
-    st.markdown("### Live and published noise monitoring")
     st.info(
-        "The strongest openly accessible NSW noise dataset is Airservices Australia's aircraft-noise monitoring network. "
-        "It records aircraft noise events around Sydney Airport and Western Sydney Airport. "
-        "This is real monitoring data, but it only covers aircraft noise at those monitor locations—not industrial noise at every EPL."
+        "There is no single public NSW live feed covering industrial noise at all EPL premises. "
+        "However, several NSW port operators publish actual logger assessments and monitoring reports. "
+        "The data below is taken from those reports; each record retains its location, date and source."
     )
 
-    live_col1, live_col2 = st.columns(2)
-    with live_col1:
-        st.markdown("#### Western Sydney Airport")
-        st.write("Airservices operates 13 community noise monitors across Western Sydney and the Blue Mountains. WebTrak shows aircraft movements and monitor noise events; the public display has a short processing delay.")
-        st.link_button("Open Western Sydney live noise monitoring (WebTrak)", "https://webtrak.emsbk.com/wsi3", use_container_width=True)
-        st.link_button("Open Western Sydney monthly noise reports", "https://aircraftnoise.airservicesaustralia.com/2026/07/23/western-sydney-noise-monitoring-report/", use_container_width=True)
-    with live_col2:
-        st.markdown("#### Sydney Airport")
-        st.write("Airservices operates a 12-monitor network around Sydney Airport and publishes monthly monitoring reports and historical trends.")
-        st.link_button("Open Sydney live noise monitoring (WebTrak)", "https://airservices.gov.au/community/environment/aircraft-noise/webtrak/", use_container_width=True)
-        st.link_button("Open Sydney monthly noise monitoring report", "https://aircraftnoise.airservicesaustralia.com/2020/04/30/sydney-noise-monitoring-report/", use_container_width=True)
-
-    st.markdown("#### Western Sydney monitoring locations")
-    st.write(", ".join(wsi_monitor_areas))
-
-    with st.expander("View Airservices Western Sydney monthly noise report inside the dashboard", expanded=True):
-        st.caption("Official interactive report from Airservices. It reports Western Sydney Airport aircraft-related noise events above 65 dBA, not industrial noise.")
-        st.components.v1.iframe(
-            "https://aircraftnoise.airservicesaustralia.com/2026/07/23/western-sydney-noise-monitoring-report/",
-            height=760,
-            scrolling=True
-        )
-    with st.expander("View Airservices Sydney Airport monthly noise report inside the dashboard", expanded=False):
-        st.caption("Official interactive monthly report for the Sydney Airport noise-monitoring network.")
-        st.components.v1.iframe(
-            "https://aircraftnoise.airservicesaustralia.com/2020/04/30/sydney-noise-monitoring-report/",
-            height=760,
-            scrolling=True
-        )
-    st.caption("Airservices' Western Sydney report describes 13 monitors. The monitoring locations are not all EPL sites, and readings are aircraft-noise context only.")
-
-    st.markdown("### Search an EPL and check nearby public noise monitors")
-    st.caption("Select an EPL to see its register location and distance to the nearest published Western Sydney monitor locations for which coordinates are available. This is proximity context, not a site noise measurement.")
-    epl_lookup = premises.copy()
-    epl_lookup["epl"] = epl_lookup["epl"].astype(str).str.replace(r"\.0$", "", regex=True)
-    epl_lookup = epl_lookup.dropna(subset=["epl"]).drop_duplicates("epl")
-    epl_lookup["display"] = epl_lookup.apply(
-        lambda r: f"EPL {r['epl']} — {r.get('premise_name', '')} ({r.get('suburb', '')})", axis=1
-    )
-    selected_noise_epl = st.selectbox(
-        "Search/select an EPL",
-        ["All EPLs"] + epl_lookup["epl"].tolist(),
-        format_func=lambda value: "All EPLs" if value == "All EPLs" else (
-            epl_lookup.loc[epl_lookup["epl"] == value, "display"].iloc[0]
-            if (epl_lookup["epl"] == value).any() else f"EPL {value}"
-        ),
-        key="noise_epl_lookup"
+    n_tab_data, n_tab_epl, n_tab_sources = st.tabs(
+        ["Published monitoring data", "Search by EPL", "Other NSW sources"]
     )
 
-    # Coordinates published in the Western Sydney Airport draft EIS noise technical paper.
-    # Only exact matching monitor names are included; no coordinates are inferred for other locations.
-    published_monitor_points = [
-        {"monitor": "Penrith (M09)", "area": "Penrith", "lat": -33.74853, "lon": 150.70149},
-        {"monitor": "Twin Creeks (M04)", "area": "Twin Creeks", "lat": -33.83801, "lon": 150.76040},
-        {"monitor": "Blaxland (M24)", "area": "Blaxland", "lat": -33.74040, "lon": 150.59817},
-        {"monitor": "Linden (M25)", "area": "Linden", "lat": -33.71669, "lon": 150.51594},
-    ]
-    if selected_noise_epl != "All EPLs":
-        selected = epl_lookup.loc[epl_lookup["epl"] == selected_noise_epl].iloc[0]
-        st.info(
-            f"**EPL {selected_noise_epl} — {selected.get('premise_name', '')}**  \n"
-            f"{selected.get('full_address', selected.get('suburb', 'Address not available'))}"
+    with n_tab_data:
+        st.markdown("### Port Botany — Sydney International Container Terminal")
+        st.caption("Hutchison Ports Australia · Environmental Noise Compliance Monitoring · January 2026 report (issued 13 February 2026)")
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Monitoring locations", "3")
+        k2.metric("Monitoring period", "12–27 Jan 2026")
+        k3.metric("Assessment metric", "LAeq / LA1 / LA90")
+        st.markdown(
+            "The report includes unattended daily monitoring and attended 15-minute measurements at "
+            "78 Australia Avenue, 34 Dent Street and 12 Military Road."
         )
-        lat = pd.to_numeric(pd.Series([selected.get("lat")]), errors="coerce").iloc[0]
-        lon = pd.to_numeric(pd.Series([selected.get("lon")]), errors="coerce").iloc[0]
-        if pd.notna(lat) and pd.notna(lon):
-            def _distance_km(lat1, lon1, lat2, lon2):
-                import math
-                p1, p2 = math.radians(float(lat1)), math.radians(float(lat2))
-                dp = math.radians(float(lat2) - float(lat1))
-                dl = math.radians(float(lon2) - float(lon1))
-                a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-                return 6371.0 * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-            monitor_distances = []
-            for m in published_monitor_points:
-                monitor_distances.append({
-                    "Noise monitor": m["monitor"],
-                    "Area": m["area"],
-                    "Distance from EPL (km)": round(_distance_km(lat, lon, m["lat"], m["lon"]), 1)
-                })
-            monitor_distances = sorted(monitor_distances, key=lambda x: x["Distance from EPL (km)"])
-            st.markdown("#### Distance to published monitor locations")
-            st.dataframe(pd.DataFrame(monitor_distances), use_container_width=True, hide_index=True)
-            st.caption("Only four monitor coordinates explicitly identified in the published Western Sydney Airport technical paper are used for this distance calculation. This is not a complete monitor coverage map.")
-        else:
-            st.warning("This EPL does not currently have usable coordinates in the register, so a monitor-distance calculation cannot be made.")
-        st.markdown("**Open the relevant public monitoring data:**")
-        st.link_button("Check Western Sydney aircraft noise and flight paths", "https://webtrak.emsbk.com/wsi3", use_container_width=True)
-        st.link_button("Check Sydney Airport aircraft noise monitoring", "https://airservices.gov.au/community/environment/aircraft-noise/webtrak/", use_container_width=True)
-        st.caption("The public aircraft-noise systems do not report industrial noise generated by the selected EPL. A nearby monitor does not establish that the EPL caused a recorded event.")
-    else:
-        st.write("Choose an EPL above to view its location and proximity to the published monitor points.")
+        attended = pd.DataFrame([
+            {"Receiver location": "78 Australia Avenue", "Period": "Day", "LA90 dB(A)": 47, "LAeq dB(A)": 52, "LA1 dB(A)": 59, "Source observations": "Local traffic; urban hum; nearby industrial noise; aircraft audible; low-level port-direction noise not attributable to SICTL."},
+            {"Receiver location": "78 Australia Avenue", "Period": "Evening", "LA90 dB(A)": 38, "LAeq dB(A)": 46, "LA1 dB(A)": 60, "Source observations": "Intermittent local traffic and urban hum; aircraft audible; no audible industrial noise from port."},
+            {"Receiver location": "78 Australia Avenue", "Period": "Night", "LA90 dB(A)": 38, "LAeq dB(A)": 42, "LA1 dB(A)": 59, "Source observations": "Local traffic, crickets and aircraft; no audible industrial noise from port."},
+            {"Receiver location": "34 Dent Street", "Period": "Day", "LA90 dB(A)": 52, "LAeq dB(A)": 57, "LA1 dB(A)": 62, "Source observations": "Local traffic, urban hum, birds, aircraft; distant industrial noise; no audible port noise."},
+            {"Receiver location": "34 Dent Street", "Period": "Evening", "LA90 dB(A)": 45, "LAeq dB(A)": 48, "LA1 dB(A)": 53, "Source observations": "Traffic, urban hum, birds and bats; distant industrial noise not from port direction."},
+            {"Receiver location": "34 Dent Street", "Period": "Night", "LA90 dB(A)": 44, "LAeq dB(A)": 47, "LA1 dB(A)": 52, "Source observations": "Traffic, urban hum, birds and bats; no audible industrial noise from port."},
+            {"Receiver location": "12 Military Road", "Period": "Day", "LA90 dB(A)": 52, "LAeq dB(A)": 58, "LA1 dB(A)": 59, "Source observations": "Traffic, aircraft and distant industrial noise; port/nearby industry audible, likely shipping companies and DP World."},
+            {"Receiver location": "12 Military Road", "Period": "Evening", "LA90 dB(A)": 49, "LAeq dB(A)": 55, "LA1 dB(A)": 60, "Source observations": "Traffic, frogs and container handling noises in direction of DP World; no audible SICTL port noise."},
+            {"Receiver location": "12 Military Road", "Period": "Night", "LA90 dB(A)": 55, "LAeq dB(A)": 56, "LA1 dB(A)": 59, "Source observations": "Traffic and nearby generator; no audible industrial noise from SICTL port."},
+        ])
+        st.markdown("#### Actual attended 15-minute noise measurements")
+        st.dataframe(attended, use_container_width=True, hide_index=True)
+        st.caption("Values transcribed from the January 2026 Hutchison Ports / NVAQ report, attended noise survey tables. These are receiver measurements, not isolated source levels.")
+        st.markdown(
+            "**Report conclusion:** the consultant concluded SICTL's operational noise contribution complied with its EPL day, evening and night limits, "
+            "even though measured ambient levels exceeded some criteria at receiver locations. The report attributes much of the ambient environment to local traffic, "
+            "urban hum, adjacent industry and aircraft; it states that port noise could not be confidently attributed to SICTL at the receivers."
+        )
+        st.link_button("Open full January 2026 SICTL noise assessment (PDF)", "https://www.hutchisonports.com.au/wp-content/uploads/2026/02/SICTL-Noise-Monitoring-Assessment-January-2026.pdf", use_container_width=True)
 
-    st.divider()
-    st.markdown("### Review site-specific industrial noise monitoring")
-    st.write("For industrial noise, public statewide live monitoring is not available. If an applicant or licensee supplies a logger export or consultant report, upload the CSV below to review the measurements against the selected EPL.")
-    noise_file = st.file_uploader("Upload noise monitoring CSV", type=["csv"], key="noise_monitoring_csv")
-    if noise_file is not None:
-        try:
-            noise_df = pd.read_csv(noise_file)
-            noise_df.columns = [str(c).strip() for c in noise_df.columns]
-            aliases = {
-                "Monitoring location": ["Monitoring location", "Location", "Logger location", "Site", "Station"],
-                "Date/time": ["Date/time", "Datetime", "DateTime", "Timestamp", "Date", "Start time"],
-                "LAeq dB(A)": ["LAeq dB(A)", "LAeq", "LAeq,period", "Leq"],
-                "LA90 dB(A)": ["LA90 dB(A)", "LA90", "RBL"],
-                "LA10 dB(A)": ["LA10 dB(A)", "LA10"],
-                "LAmax dB(A)": ["LAmax dB(A)", "LAmax", "Lmax"],
-                "Latitude": ["Latitude", "lat"], "Longitude": ["Longitude", "lon", "lng"],
-                "EPL": ["EPL", "EPL number", "Licence number"],
-                "Monitoring period": ["Monitoring period", "Period", "Time period"],
-                "Noise source/context": ["Noise source/context", "Source", "Context", "Noise source"]
-            }
-            rename = {}
-            for target, candidates in aliases.items():
-                if target not in noise_df.columns:
-                    found = next((c for c in candidates if c in noise_df.columns), None)
-                    if found:
-                        rename[found] = target
-            noise_df = noise_df.rename(columns=rename)
-            if selected_noise_epl != "All EPLs":
-                if "EPL" in noise_df.columns:
-                    epl_values = noise_df["EPL"].astype(str).str.extract(r"(\d+)")[0]
-                    noise_df = noise_df.loc[epl_values == str(selected_noise_epl)].copy()
-                else:
-                    st.warning("The CSV has no EPL column, so its records cannot be reliably linked to the selected licence.")
-                    noise_df = noise_df.iloc[0:0].copy()
-            metrics = [c for c in ["LAeq dB(A)", "LA90 dB(A)", "LA10 dB(A)", "LAmax dB(A)"] if c in noise_df.columns]
-            if not metrics:
-                st.error("No recognised noise metrics were found. Expected LAeq, LA90, LA10 or LAmax columns.")
-            elif noise_df.empty:
-                st.info("No matching logger records were found in this uploaded file. This does not mean the site is quiet.")
+        st.divider()
+        st.markdown("### Bays Port — Port Authority of NSW")
+        p1, p2, p3 = st.columns(3)
+        p1.metric("Permanent monitoring devices", "4")
+        p2.metric("Vessels monitored (FY2024–25)", "127")
+        p3.metric("Reported compliance", "98%")
+        st.write("Port Authority's 2024–25 Annual Report records 125 of 127 monitored vessels compliant with its vessel-noise trigger limits (96% for bulk/non-cruise vessels and 100% for cruise ships). Monthly noise monitoring reports are published by the Port Authority.")
+        st.link_button("Open Port Authority of NSW Annual Report 2024–25", "https://www.portauthoritynsw.com.au/sites/default/files/2025-12/Port%20Authority%20of%20NSW%20Annual%20Report%202024-25.pdf", use_container_width=True)
+
+        st.divider()
+        st.markdown("### Port Botany — NSW Ports permanent monitoring and investigations")
+        st.write("NSW Ports reports permanent noise monitors around Port Botany since 2017, with an additional monitor installed in January 2022. Its published 2020–21 investigation includes unattended and attended measurements at residential receivers around Botany, Matraville and Little Bay.")
+        st.write("The EPA's published investigation summary says low-frequency noise was primarily associated with ships berthed at Port Botany during the investigated period, while later banging, crashing, beeping and alarm complaints were considered more likely to arise from a range of non-vessel industrial sources.")
+        st.link_button("NSW EPA — Port Botany noise investigation", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates-on-issues/Noise-investigations/Port-Botany-noise", use_container_width=True)
+        st.link_button("NSW Ports — full Port Botany noise investigation", "https://www.nswports.com.au/resource/port-botany-noise-investigation-full-report", use_container_width=True)
+        st.link_button("NSW Ports — noise monitoring and mitigation measures", "https://www.nswports.com.au/noise-monitoring-and-mitigation-measures", use_container_width=True)
+
+        st.divider()
+        st.markdown("### Port of Newcastle — Mayfield")
+        st.write("Port of Newcastle publishes annual site-wide noise verification reports, including 2025, and separate noise monitoring reports for the Stolthaven Mayfield terminal under its approval and EPL reporting requirements.")
+        st.link_button("Open Port of Newcastle noise and vibration monitoring reports", "https://pon.com.au/landside/major-projects/mayfield-concept-plan/", use_container_width=True)
+
+    with n_tab_epl:
+        st.markdown("### Search the EPL register")
+        st.caption("Select a licence to find published noise information for its broader port/industrial precinct, where a relevant public dataset exists. This is a document discovery aid—not a finding that the selected EPL caused the measured noise.")
+        epl_lookup = premises.copy()
+        epl_lookup["epl"] = epl_lookup["epl"].astype(str).str.replace(r"\.0$", "", regex=True)
+        epl_lookup = epl_lookup.dropna(subset=["epl"]).drop_duplicates("epl")
+        epl_lookup["display"] = epl_lookup.apply(
+            lambda r: f"EPL {r['epl']} — {r.get('premise_name', '')} ({r.get('suburb', '')})", axis=1
+        )
+        selected_noise_epl = st.selectbox(
+            "Search/select an EPL",
+            [""] + epl_lookup["epl"].tolist(),
+            format_func=lambda value: "Choose an EPL…" if value == "" else (
+                epl_lookup.loc[epl_lookup["epl"] == value, "display"].iloc[0]
+                if (epl_lookup["epl"] == value).any() else f"EPL {value}"
+            ),
+            key="noise_epl_lookup_v22"
+        )
+        if selected_noise_epl:
+            selected = epl_lookup.loc[epl_lookup["epl"] == selected_noise_epl].iloc[0]
+            suburb = str(selected.get("suburb", "")).upper()
+            address = str(selected.get("full_address", "")).upper()
+            text_loc = suburb + " " + address
+            st.info(f"**EPL {selected_noise_epl} — {selected.get('premise_name', '')}**  \n{selected.get('full_address', '')}")
+            precinct = None
+            if any(x in text_loc for x in ["BOTANY", "MATRAVILLE", "MASCOT", "BANKSMEADOW", "PORT BOTANY"]):
+                precinct = "Port Botany"
+            elif any(x in text_loc for x in ["MAYFIELD", "CARRINGTON", "NEWCASTLE", "KOORAGANG"]):
+                precinct = "Port of Newcastle"
+            elif any(x in text_loc for x in ["BALMAIN", "GLEBE", "WHITE BAY", "ROZELLE"]):
+                precinct = "Bays Port"
+            elif any(x in text_loc for x in ["PORT KEMBLA", "WOLLONGONG", "CRINGILA"]):
+                precinct = "Port Kembla"
+            if precinct == "Port Botany":
+                st.success("A published Port Botany noise-report collection is available for this broader precinct.")
+                st.markdown("- Hutchison Ports SICTL January 2026 assessment: three receiver locations and actual LAeq/LA90/LA1 results.\n- NSW Ports permanent monitor programme and Port Botany investigations.\n- EPA investigation findings for low-frequency vessel noise and later industrial noise complaints.")
+                st.link_button("Open January 2026 Port Botany logger assessment", "https://www.hutchisonports.com.au/wp-content/uploads/2026/02/SICTL-Noise-Monitoring-Assessment-January-2026.pdf", use_container_width=True)
+                st.link_button("Open NSW EPA Port Botany noise investigation", "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates-on-issues/Noise-investigations/Port-Botany-noise", use_container_width=True)
+            elif precinct == "Port of Newcastle":
+                st.success("Port of Newcastle publishes annual site-wide noise verification reports and Mayfield terminal monitoring reports.")
+                st.link_button("Open Port of Newcastle noise reports (including 2025)", "https://pon.com.au/landside/major-projects/mayfield-concept-plan/", use_container_width=True)
+            elif precinct == "Bays Port":
+                st.success("Port Authority publishes vessel-noise monitoring information for Bays Port, including four permanent monitoring devices and FY2024–25 vessel monitoring results.")
+                st.link_button("Open Port Authority Annual Report 2024–25", "https://www.portauthoritynsw.com.au/sites/default/files/2025-12/Port%20Authority%20of%20NSW%20Annual%20Report%202024-25.pdf", use_container_width=True)
+            elif precinct == "Port Kembla":
+                st.warning("No comparable public site-wide live noise dataset was identified for this location in the sources reviewed. Check the port operator's environmental reports and the EPL's specific monitoring/reporting conditions.")
             else:
-                for col in metrics:
-                    noise_df[col] = pd.to_numeric(noise_df[col], errors="coerce")
-                st.metric("Matching monitoring records", f"{len(noise_df):,}")
-                cols = [c for c in ["EPL", "Monitoring location", "Date/time", "Monitoring period", "Noise source/context", *metrics] if c in noise_df.columns]
-                st.dataframe(noise_df[cols], use_container_width=True, hide_index=True)
-                st.dataframe(noise_df[metrics].describe().round(1), use_container_width=True)
-                st.download_button("Download reviewed noise records", noise_df.to_csv(index=False).encode("utf-8"), "noise_monitoring_review.csv", "text/csv")
-        except Exception as exc:
-            st.error(f"Could not read this noise CSV: {exc}")
+                st.warning("No precinct-level public noise dataset was identified for this EPL's suburb/address in the sources currently indexed. This is not evidence that the premises is quiet or has no noise monitoring. Check its EPL conditions, annual returns, monitoring reports and planning documents.")
+            st.caption("Precinct matching is based on the register address only. It does not link a noise reading to the selected licensee or establish source attribution.")
+        else:
+            st.write("Choose an EPL to see whether a relevant public port-noise report collection exists for its suburb/precinct.")
 
-    st.markdown("### Important interpretation")
-    st.warning(
-        "Airservices noise monitoring measures aircraft-related noise events at selected community locations. "
-        "It cannot identify industrial noise from an EPL. Traffic counts and modelled transport-noise maps are contextual datasets, "
-        "not measurements of noise at a licensed premises. Use site-specific logger evidence and the applicable NSW EPA Noise Policy for Industry "
-        "and licence conditions when assessing industrial noise."
-    )
-    st.markdown("[NSW EPA Noise Policy for Industry](https://www.epa.nsw.gov.au/your-environment/noise/industrial-noise/noise-policy-for-industry)")
+    with n_tab_sources:
+        st.markdown("### NSW noise-monitoring source register")
+        sources = [
+            {"Area / operator": "Port Botany — Hutchison Ports / SICTL", "Evidence published": "January 2026 noise compliance assessment; attended and unattended logger results at three residential receivers.", "Data type": "Measured dB(A), LAeq / LA1 / LA90", "Link": "https://www.hutchisonports.com.au/wp-content/uploads/2026/02/SICTL-Noise-Monitoring-Assessment-January-2026.pdf"},
+            {"Area / operator": "Port Botany — NSW Ports", "Evidence published": "Permanent monitor programme since 2017; investigation report with residential monitoring around Botany, Matraville and Little Bay.", "Data type": "Permanent monitor programme and historical investigation", "Link": "https://www.nswports.com.au/noise-monitoring-and-mitigation-measures"},
+            {"Area / operator": "Port Botany — EPA NSW", "Evidence published": "EPA investigation summary and source findings for low-frequency vessel noise and other industrial noise complaints.", "Data type": "Investigation findings", "Link": "https://www.epa.nsw.gov.au/Working-together/Community-engagement/updates-on-issues/Noise-investigations/Port-Botany-noise"},
+            {"Area / operator": "Bays Port — Port Authority NSW", "Evidence published": "Four permanent noise devices; FY2024–25 monitoring results for 127 vessels.", "Data type": "Vessel-noise trigger/compliance summary", "Link": "https://www.portauthoritynsw.com.au/sites/default/files/2025-12/Port%20Authority%20of%20NSW%20Annual%20Report%202024-25.pdf"},
+            {"Area / operator": "Port of Newcastle — Mayfield", "Evidence published": "Annual site-wide noise verification reports through 2025; Stolthaven bimonthly/annual monitoring reports.", "Data type": "Site-wide verification and EPL/approval monitoring reports", "Link": "https://pon.com.au/landside/major-projects/mayfield-concept-plan/"},
+            {"Area / operator": "Port Botany — Hutchison Ports (SICTL)", "Evidence published": "Noise compliance assessments published semi-annually, including January 2026.", "Data type": "Measured environmental noise compliance assessments", "Link": "https://www.hutchisonports.com.au/operations/monitoring-and-reporting/"},
+        ]
+        st.dataframe(pd.DataFrame(sources), use_container_width=True, hide_index=True)
+        for item in sources:
+            st.markdown(f"**{item['Area / operator']}** — [{item['Evidence published']}]({item['Link']})")
+        st.warning(
+            "These are published reports and monitoring summaries, not one harmonised live feed. Measurement periods, metrics, "
+            "locations and assessment methods differ. Do not compare raw dB values across reports without checking the measurement period, "
+            "metric, receiver location, weather exclusions and applicable criteria."
+        )
+        st.markdown("[NSW EPA Noise Policy for Industry](https://www.epa.nsw.gov.au/your-environment/noise/industrial-noise/noise-policy-for-industry)")
 
 with main_air_tab:
     st.divider()

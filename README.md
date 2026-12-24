@@ -86,3 +86,16 @@ Important limitations:
 - The monitor-distance calculation is limited to four monitor points with published coordinates in the cited technical paper; it is not the complete active network.
 - A nearby monitor does not prove that an EPL caused a noise event.
 - No live statewide industrial-noise feed is available through these public sources.
+
+
+## v2.2 — Noise Watch data-first redesign
+
+Noise Watch now displays actual published NSW port-noise monitoring evidence rather than focusing on aircraft noise:
+- Hutchison Ports / SICTL Port Botany January 2026 assessment with transcribed attended 15-minute LAeq, LA90 and LA1 measurements at three receiver locations.
+- NSW Ports Port Botany permanent monitoring programme and investigation report links.
+- NSW EPA Port Botany investigation findings.
+- Port Authority of NSW Bays Port FY2024–25 summary: four permanent monitoring devices and 127 vessels monitored, 125 compliant (98%).
+- Port of Newcastle Mayfield annual site-wide noise verification reports through 2025 and Stolthaven monitoring reports.
+- EPL lookup maps register suburb/address to a known port precinct only for report discovery; it does not attribute a noise result to the EPL.
+
+Source data are report-based, not a unified live statewide noise feed. Raw metrics and conclusions must be interpreted with each report's own context and cannot be compared without checking metric, averaging period, receiver, weather exclusions and applicable licence criteria.
