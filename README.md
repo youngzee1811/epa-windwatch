@@ -114,3 +114,8 @@ OPENAI_MODEL = "gpt-6.3-astra"
 The OpenAI Python SDK is added to requirements.txt. API use is billed separately from ChatGPT subscriptions. Keep the API key in Streamlit Secrets only; never commit it to GitHub.
 
 The AI only analyses data already loaded in the current Streamlit session. Refresh the relevant dashboard sections first. It does not automatically fetch missing live feeds or search the web. This is a demonstration implementation and requires testing against live app data and organisational security approval before operational use.
+
+
+## v2.3.1 — AI Assistant interaction fix
+
+Replaces the chat-input control with an explicit question field and Send question button because the original tab-embedded chat input did not reliably submit in the deployed layout. The complete context-build and API request now run inside the error handler, and the UI displays the exception type/message for diagnosis. The assistant prompt now handles after-hours/this-week questions conservatively: it summarises only the forecast and monitoring horizon actually available and does not invent incidents, warnings or rosters.
