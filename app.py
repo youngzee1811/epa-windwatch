@@ -671,8 +671,56 @@ with main_odour_tab:
                     bad_air = pd.DataFrame()
                 if not bad_air.empty:
                     st.warning(f"{len(bad_air):,} latest observation(s) are categorised Poor, Very Poor or Extremely Poor.")
-                    alert_cols = [c for c in ["Monitoring station", "Observation period", "Parameter", "Reading", "Units", "Averaging period", "Air quality category", "Nearest EPL distance (km)", "Nearby EPLs"] if c in bad_air.columns]
+
+                    # The NSW API may return the Air Quality Category separately
+                    # from pollutant measurements. Match PM readings only where
+                    # station ID and observation period are exactly the same.
+                    def _normalise_pollutant(value):
+                        return re.sub(r"[^a-z0-9]", "", str(value).casefold())
+
+                    pollutant_rows = latest_df.copy()
+                    if {"Site ID", "Observation period", "Parameter", "Reading"}.issubset(pollutant_rows.columns):
+                        pollutant_rows["Site ID"] = pollutant_rows["Site ID"].astype(str)
+                        pollutant_rows["Observation period"] = pollutant_rows["Observation period"].astype(str)
+                        pollutant_rows["Reading"] = pd.to_numeric(pollutant_rows["Reading"], errors="coerce")
+                        pollutant_rows["_parameter_key"] = pollutant_rows["Parameter"].map(_normalise_pollutant)
+
+                        def _matching_reading(row, parameter_keys):
+                            matched = pollutant_rows[
+                                pollutant_rows["Site ID"].eq(str(row.get("Site ID", "")))
+                                & pollutant_rows["Observation period"].eq(str(row.get("Observation period", "")))
+                                & pollutant_rows["_parameter_key"].isin(parameter_keys)
+                                & pollutant_rows["Reading"].notna()
+                                & pollutant_rows["Reading"].ge(0)
+                            ]
+                            if matched.empty:
+                                return "Not reported"
+                            values = matched["Reading"].dropna().drop_duplicates().tolist()
+                            return ", ".join(f"{float(value):g}" for value in values)
+
+                        bad_air["PM2.5 (µg/m³)"] = bad_air.apply(
+                            lambda row: _matching_reading(row, {"pm25", "particulatematter25", "pm25hourlyaverage"}),
+                            axis=1,
+                        )
+                        bad_air["PM10 (µg/m³)"] = bad_air.apply(
+                            lambda row: _matching_reading(row, {"pm10", "particulatematter10", "pm10hourlyaverage"}),
+                            axis=1,
+                        )
+                    else:
+                        bad_air["PM2.5 (µg/m³)"] = "Not reported"
+                        bad_air["PM10 (µg/m³)"] = "Not reported"
+
+                    alert_cols = [c for c in [
+                        "Monitoring station", "Observation period", "PM2.5 (µg/m³)",
+                        "PM10 (µg/m³)", "Air quality category",
+                        "Nearest EPL distance (km)", "Nearby EPLs"
+                    ] if c in bad_air.columns]
                     st.dataframe(bad_air[alert_cols], use_container_width=True, hide_index=True)
+                    st.caption(
+                        "PM readings are shown only when they match the same station and observation period as the alert. "
+                        "'Not reported' means the NSW feed did not provide a matching pollutant reading. "
+                        "Nearby EPLs are proximity context only, not evidence of source."
+                    )
                 else:
                     st.success("No latest NSW monitoring observations are currently categorised Poor or worse in the returned dataset. This is not a site-specific all-clear.")
                 st.markdown("#### Latest available monitoring results")
