@@ -119,3 +119,8 @@ The AI only analyses data already loaded in the current Streamlit session. Refre
 ## v2.3.1 — AI Assistant interaction fix
 
 Replaces the chat-input control with an explicit question field and Send question button because the original tab-embedded chat input did not reliably submit in the deployed layout. The complete context-build and API request now run inside the error handler, and the UI displays the exception type/message for diagnosis. The assistant prompt now handles after-hours/this-week questions conservatively: it summarises only the forecast and monitoring horizon actually available and does not invent incidents, warnings or rosters.
+
+
+## v2.3.2 — AI Assistant no-response fix
+
+Replaces the chat_input widget with a form and explicit Send question button, wraps context preparation and API invocation in error handling, adds a 60-second timeout and response-text fallback extraction, and displays a visible message if the API returns no readable text. This is intended to address cases where a submitted question disappears without a visible answer.
