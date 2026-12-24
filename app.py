@@ -17,9 +17,9 @@ from windwatch import (load_licence_register, load_bom_public_forecast_text,
                        add_epl_context_to_points, add_epl_context_to_nsw_observations, add_nsw_air_screening_category, build_nsw_air_alerts,
                        fetch_nsw_air_sites, fetch_nsw_air_parameters, fetch_nsw_air_observations, normalise_nsw_air_observations, build_nsw_air_history_request)
 
-st.set_page_config(page_title="EPA WindWatch", page_icon="🌬️", layout="wide")
-st.title("🌬️ EPA WindWatch v1.8")
-st.caption("Environmental screening dashboard for NSW EPL premises · Wind · Particulate matter · Odour and air quality")
+st.set_page_config(page_title="EPA Environmental Intelligence Hub", page_icon="🌏", layout="wide")
+st.title("🌏 EPA Environmental Intelligence Hub v2.0")
+st.caption("Environmental screening dashboard for NSW EPL premises · Wind · Air quality · Odour · Noise")
 ROOT = Path(__file__).parent
 DATA_FILE = ROOT / "epawindwatch_issued_list_nsw.xlsx"
 COORD_FILE = ROOT / "geocoded_premises.csv"
@@ -41,7 +41,7 @@ smtp_cfg = {k: secret("email", k, "") for k in ["host", "port", "username", "pas
 email_ready = all(smtp_cfg.values())
 
 with st.sidebar:
-    st.header("Wind alert settings")
+    st.header("Wind Watch settings")
     wind_threshold = st.number_input("Sustained wind threshold (km/h)", 5, 150, 30, 5)
     gust_threshold = st.number_input("Wind gust threshold (km/h)", 5, 200, 45, 5)
     st.caption("Alert if either threshold is met or exceeded.")
@@ -93,7 +93,7 @@ c3.metric("Premises with coordinates", f"{premises['lat'].notna().sum():,}")
 approx_count = int(premises.get("coordinate_quality", pd.Series("", index=premises.index)).astype(str).str.contains("approx", case=False, na=False).sum())
 c4.metric("Approximate coordinates", f"{approx_count:,}")
 
-main_wind_tab, main_purpleair_tab, main_odour_tab = st.tabs(["🌬️ Wind", "🟣 PurpleAir", "👃 Odour & NSW Air Quality"])
+main_wind_tab, main_air_tab, main_noise_tab = st.tabs(["🌬️ Wind Watch", "🌫️ Air Watch", "🔊 Noise Watch"])
 
 with main_wind_tab:
     with st.expander("BoM public NSW regional forecast", expanded=False):
@@ -378,7 +378,7 @@ with main_wind_tab:
 
 
 
-with main_purpleair_tab:
+with main_air_tab:
     st.subheader("PurpleAir air quality and particulate intelligence")
     st.caption("Public outdoor PurpleAir sensor observations across NSW, alongside EPL premises. PM2.5 readings are supplementary screening information, not regulatory monitoring or proof of source.")
 
@@ -604,7 +604,143 @@ with main_purpleair_tab:
 
 
 
-with main_odour_tab:
+
+with main_noise_tab:
+    st.subheader("Noise intelligence and monitoring records")
+    st.caption("A screening workspace for measured noise logger results, transport-noise context and publicly available monitoring reports. It is not a live statewide noise-monitoring feed.")
+
+    st.markdown("#### Find noise information by EPL")
+    st.caption("Search the EPA licence register to identify a premises. Uploaded noise records can then be filtered to that EPL where the CSV contains an EPL number.")
+    epl_lookup = premises.copy()
+    epl_lookup["epl"] = epl_lookup["epl"].astype(str).str.replace(r"\\.0$", "", regex=True)
+    epl_lookup = epl_lookup.dropna(subset=["epl"]).drop_duplicates("epl")
+    epl_lookup["display"] = epl_lookup.apply(
+        lambda r: f"EPL {r['epl']} — {r.get('premise_name', '')} ({r.get('suburb', '')})", axis=1
+    )
+    epl_options = ["All EPLs"] + epl_lookup["epl"].tolist()
+    selected_noise_epl = st.selectbox(
+        "Search/select an EPL",
+        epl_options,
+        format_func=lambda value: "All EPLs" if value == "All EPLs" else (
+            epl_lookup.loc[epl_lookup["epl"] == value, "display"].iloc[0]
+            if (epl_lookup["epl"] == value).any() else f"EPL {value}"
+        ),
+        key="noise_epl_lookup"
+    )
+    selected_noise_premise = None
+    if selected_noise_epl != "All EPLs":
+        selected_noise_premise = epl_lookup.loc[epl_lookup["epl"] == selected_noise_epl].iloc[0]
+        st.info(
+            f"Selected: EPL {selected_noise_epl} · {selected_noise_premise.get('premise_name', '')} · "
+            f"{selected_noise_premise.get('full_address', selected_noise_premise.get('suburb', ''))}"
+        )
+        st.caption("The licence register identifies the premises; it does not itself contain noise measurements. Noise evidence must come from a logger dataset, monitoring report or other verified source.")
+    st.info("There is no freely accessible, continuous statewide NSW environmental-noise API comparable to the NSW Air Quality API. The sources below mix modelled transport-noise exposure, traffic activity data and project-specific measured noise reports. They must not be treated as interchangeable.")
+
+    source_tab, upload_tab, guidance_tab = st.tabs(["Open data and source register", "Review a noise monitoring CSV", "Assessment notes"])
+    with source_tab:
+        st.markdown("""
+### Publicly available noise and traffic information
+
+**Transport noise exposure modelling — AURIN / Ambient Maps**  
+National modelled road, rail and aircraft noise exposure. The model is representative of 2018; detailed building-level data may require access approval and is not live logger measurement.  
+[AURIN noise data access and description](https://aurin.org.au/resources/data/ambient-maps-noise-data/) · [AURIN dataset announcement](https://aurin.org.au/announcing-our-new-noise-mapping-datasets/)
+
+**NSW road traffic counts — Transport for NSW**  
+Traffic station locations and historical traffic counts can provide road-activity context. Traffic volume is not a sound level in dB(A), and TfNSW notes data-quality and sensor-availability limitations.  
+[NSW Roads Traffic Volume Counts](https://opendata.transport.nsw.gov.au/dataset/nsw-roads-traffic-volume-counts-api)
+
+**Project-specific noise logger reports — NSW Planning Portal**  
+Some environmental assessment documents include measured LAeq, LA90, LA10 and LAmax, logger locations and monitoring periods. These are project-specific records, not a unified live network.  
+[NSW Planning Portal major project documents](https://www.planningportal.nsw.gov.au/major-projects)
+
+**Data.NSW noise-related records**  
+Search for project-specific noise and monitoring datasets. Coverage and measurement metadata vary.  
+[Search Data.NSW noise datasets](https://data.nsw.gov.au/data/dataset/?tags=noise)
+""")
+        st.warning("Do not infer an EPL breach or attribute noise to a nearby premises from modelled transport exposure, traffic counts, or a logger located elsewhere. Site-specific assessment requires suitable measurements, context and applicable licence/policy criteria.")
+
+    with upload_tab:
+        st.markdown("### Import measured noise logger results")
+        st.write("Upload a CSV exported from a noise logger or monitoring report. The file is reviewed in this session only; it is not saved to GitHub or retained as a monitoring feed.")
+        noise_file = st.file_uploader("Upload noise monitoring CSV", type=["csv"], key="noise_monitoring_csv")
+        if noise_file is not None:
+            try:
+                noise_df = pd.read_csv(noise_file)
+                noise_df.columns = [str(c).strip() for c in noise_df.columns]
+                aliases = {
+                    "Monitoring location": ["Monitoring location", "Location", "Logger location", "Site", "Station"],
+                    "Date/time": ["Date/time", "Datetime", "DateTime", "Timestamp", "Date", "Start time"],
+                    "LAeq dB(A)": ["LAeq dB(A)", "LAeq", "LAeq,period", "Leq"],
+                    "LA90 dB(A)": ["LA90 dB(A)", "LA90", "RBL"],
+                    "LA10 dB(A)": ["LA10 dB(A)", "LA10"],
+                    "LAmax dB(A)": ["LAmax dB(A)", "LAmax", "Lmax"],
+                    "Latitude": ["Latitude", "lat"], "Longitude": ["Longitude", "lon", "lng"],
+                    "EPL": ["EPL", "EPL number", "Licence number"],
+                    "Monitoring period": ["Monitoring period", "Period", "Time period"],
+                    "Noise source/context": ["Noise source/context", "Source", "Context", "Noise source"]
+                }
+                rename = {}
+                for target, candidates in aliases.items():
+                    if target not in noise_df.columns:
+                        found = next((c for c in candidates if c in noise_df.columns), None)
+                        if found: rename[found] = target
+                noise_df = noise_df.rename(columns=rename)
+                if selected_noise_epl != "All EPLs":
+                    if "EPL" in noise_df.columns:
+                        epl_values = noise_df["EPL"].astype(str).str.extract(r"(\\d+)")[0]
+                        noise_df = noise_df.loc[epl_values == str(selected_noise_epl)].copy()
+                        st.caption(f"Filtered imported records to EPL {selected_noise_epl}.")
+                    else:
+                        st.warning("This uploaded CSV has no recognised EPL column, so its records cannot be reliably linked to the selected licence. Add an 'EPL' column to the CSV to enable exact filtering.")
+                        noise_df = noise_df.iloc[0:0].copy()
+                metrics = [c for c in ["LAeq dB(A)", "LA90 dB(A)", "LA10 dB(A)", "LAmax dB(A)"] if c in noise_df.columns]
+                if not metrics:
+                    st.error("No recognised noise metric columns found. Expected LAeq, LA90, LA10 or LAmax (dB(A)).")
+                elif noise_df.empty:
+                    st.info("No uploaded noise monitoring records match this EPL. This does not mean the premises is quiet; it means no matching records were supplied in the uploaded file.")
+                else:
+                    for col in metrics: noise_df[col] = pd.to_numeric(noise_df[col], errors="coerce")
+                    st.metric("Imported monitoring records", f"{len(noise_df):,}")
+                    cols = [c for c in ["EPL", "Monitoring location", "Date/time", "Monitoring period", "Noise source/context", *metrics, "Latitude", "Longitude"] if c in noise_df.columns]
+                    st.dataframe(noise_df[cols], use_container_width=True, hide_index=True)
+                    st.markdown("#### Measurement summary")
+                    st.dataframe(noise_df[metrics].describe().round(1), use_container_width=True)
+                    st.download_button("Download reviewed noise records", noise_df.to_csv(index=False).encode("utf-8"), "environmental_noise_review.csv", "text/csv")
+                    if {"Latitude", "Longitude"}.issubset(noise_df.columns):
+                        mapped = noise_df.copy()
+                        mapped["Latitude"] = pd.to_numeric(mapped["Latitude"], errors="coerce")
+                        mapped["Longitude"] = pd.to_numeric(mapped["Longitude"], errors="coerce")
+                        mapped = mapped.dropna(subset=["Latitude", "Longitude"])
+                        mapped = mapped[mapped["Latitude"].between(-45, -28) & mapped["Longitude"].between(140, 160)]
+                        if not mapped.empty:
+                            noise_map = folium.Map(location=[mapped["Latitude"].mean(), mapped["Longitude"].mean()], zoom_start=7)
+                            for _, row in mapped.iterrows():
+                                loc = str(row.get("Monitoring location", "Noise logger"))
+                                leq = row.get("LAeq dB(A)")
+                                value = f"{leq:.1f} dB(A)" if pd.notna(leq) else "not supplied"
+                                folium.CircleMarker([row["Latitude"], row["Longitude"]], radius=5, color="purple", fill=True, fill_opacity=.75, popup=f"{loc}<br>LAeq: {value}").add_to(noise_map)
+                            st.markdown("#### Logger locations")
+                            st_folium(noise_map, use_container_width=True, height=420, key="noise_upload_map")
+                    st.caption("Measurements are displayed as supplied. The app does not validate calibration, meteorological exclusions, measurement protocols or compliance against a licence or noise policy.")
+            except Exception as exc:
+                st.error(f"Could not read this noise CSV: {exc}")
+
+    with guidance_tab:
+        st.markdown("""
+### Common noise metrics
+- **LAeq:** equivalent continuous A-weighted sound level over the stated measurement period.
+- **LA90:** level exceeded for 90% of the measurement period; often used when establishing background noise.
+- **LA10:** level exceeded for 10% of the measurement period; commonly used in traffic-noise descriptions.
+- **LAmax:** maximum recorded A-weighted sound level, subject to logger time weighting and setup.
+
+These metrics are not interchangeable. A valid comparison depends on duration, time period, source, receiver location, logger class/calibration, weather and applicable assessment criteria.
+
+[NSW EPA Noise Policy for Industry](https://www.epa.nsw.gov.au/your-environment/noise/industrial-noise/noise-policy-for-industry)
+""")
+        st.warning("This tool is an assessment aid, not a noise compliance calculator. Officers must assess source material and applicable licence conditions independently.")
+
+with main_air_tab:
     st.divider()
     st.subheader("Odour and NSW air-quality intelligence")
     st.caption("Combines publicly published EPA hydrogen sulphide monitoring information with the NSW Air Quality Monitoring Network API. H₂S source pages may provide historical charts but do not currently expose a documented public data API; the NSW Air Quality API provides machine-readable hourly pollutant and meteorological observations.")
@@ -756,7 +892,7 @@ with main_odour_tab:
         except Exception as exc:
             st.error(f"NSW Air Quality observations are temporarily unavailable: {exc}")
             st.info(
-                "WindWatch has not received the observations feed. This does not mean the monitoring stations "
+                "The dashboard has not received the observations feed. This does not mean the monitoring stations "
                 "have stopped measuring. The NSW API may be temporarily unavailable."
             )
             st.markdown(
@@ -766,7 +902,7 @@ with main_odour_tab:
                 "[Historical data download](https://www.airquality.nsw.gov.au/air-quality-data-services/data-download-facility)"
             )
             st.caption(
-                "WindWatch retries temporary API errors automatically. The API does not require a WindWatch API key. "
+                "The dashboard retries temporary API errors automatically. The API does not require a WindWatch API key. "
                 "If HTTP 500 continues, contact nswairAPI@environment.nsw.gov.au."
             )
 

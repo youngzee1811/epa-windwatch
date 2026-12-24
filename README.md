@@ -1,4 +1,4 @@
-# EPA WindWatch v0.9
+# EPA Environmental Intelligence Hub v0.9
 
 A Streamlit early-warning screening prototype for forecast windy conditions at NSW EPL premises.
 
@@ -45,7 +45,28 @@ If the app uses Google Geocoding or SMTP, configure secrets in Streamlit Cloud's
 - Air-quality alert rows are based only on the station AQC supplied by the NSW API; locally inferred pollutant categories are not promoted to station alerts.
 - Displays the NSW determining pollutant and its matching observation value/units when returned.
 - Matches PM2.5 and standard PM10 by station ID, date, hour and exact parameter code. The separate Dustwatch PM10d parameter is not substituted for standard PM10.
-- De-duplicates repeated station/hour category records. If the API returns multiple values for an exact pollutant match, WindWatch flags this instead of combining them.
+- De-duplicates repeated station/hour category records. If the API returns multiple values for an exact pollutant match, Environmental Intelligence Hub flags this instead of combining them.
 - Retains 821 address/site coordinates and 534 approximate locality proxies (1,355 total).
 
 The NSW API response has not been live-verified as part of this package build. The synthetic test confirms the parsing and matching behaviour for the documented API field structure.
+
+
+## v2.0 — Noise Intelligence and product rename
+
+The application is now named **EPA Environmental Intelligence Hub** to reflect its wider scope: licensing register context, wind screening, PurpleAir, NSW air quality, odour information and noise intelligence.
+
+The Noise Intelligence tab provides public-source links, clear separation between modelled transport noise, traffic-volume context and measured logger data, and CSV import/review of project-specific logger results (LAeq, LA90, LA10 and LAmax where supplied). Optional mapping is available when uploaded CSVs contain latitude and longitude.
+
+There is no freely accessible continuous statewide NSW environmental-noise API equivalent to the NSW Air Quality API. AURIN/Ambient transport-noise products are modelled exposure data (representative of 2018) and detailed access may be restricted. Transport for NSW traffic counts describe vehicle activity, not noise levels. Planning Portal logger reports are project-specific documents, not a unified live network. Uploaded noise CSVs are processed in the current session and are not persisted. The app does not validate calibration, weather exclusions, measurement protocols or compliance.
+
+
+## v2.0 — Three monitoring areas and EPL noise lookup
+
+The main navigation is organised into:
+- **Wind Watch** — wind screening and BoM regional forecast information.
+- **Air Watch** — PurpleAir community sensor information and official NSW Air Quality observations.
+- **Noise Watch** — public noise-data sources, uploaded logger measurements and assessment guidance.
+
+Noise Watch includes a searchable EPL selector. When an officer uploads a noise-monitoring CSV with an `EPL` or `EPL number` column, records are filtered to the selected EPL. If the uploaded file has no EPL identifier, the app does not infer a link from proximity or premise name; it explains that the records cannot be reliably linked. No matching uploaded records means no supplied evidence, not proof that a premises is quiet.
+
+Noise data sources remain distinct: modelled transport-noise exposure and traffic counts are contextual information, not measured site noise. The app does not make compliance determinations or attribute noise to an EPL.
